@@ -1161,3 +1161,82 @@ fn error_answers_name_the_reason() {
     let text = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(text.contains("inactive node nowhere"), "{text}");
 }
+
+// ---------------- rules a workload or a policy states ----------------
+
+#[test]
+fn a_workload_can_forbid_pinning() {
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = start_coordinator(&dir.path().join("coordinator"));
+    let node = start_node(
+        "n1",
+        coordinator.listen_addr().unwrap(),
+        &dir.path().join("n1"),
+    );
+    let mut spec = workload_spec();
+    spec.protection.allow_pin = false;
+    let workload = coordinator
+        .create_workload(&spec, None, &ctx())
+        .unwrap()
+        .workload_id;
+    let state = Arc::new(Mutex::new(b"state".to_vec()));
+    node.attach_workload(&workload, 0, vec![Arc::new(state_provider(&state))])
+        .unwrap();
+    let checkpoint = coordinator
+        .request_capture(&workload, &capture_options("app"), &ctx())
+        .unwrap()
+        .checkpoint_id
+        .unwrap();
+    let before = coordinator.checkpoint_get(&checkpoint).unwrap().unwrap();
+    let refused = coordinator.protect_checkpoint(&checkpoint, true, &ctx());
+    assert!(matches!(refused, Err(FabricError::PolicyViolation(_))));
+    let after = coordinator.checkpoint_get(&checkpoint).unwrap().unwrap();
+    assert_eq!(after.protection, before.protection);
+    coordinator
+        .protect_checkpoint(&checkpoint, false, &ctx())
+        .unwrap();
+    node.shutdown();
+    coordinator.shutdown();
+}
+
+#[test]
+fn a_capture_needs_the_role_that_may_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut policy = PolicySet::default();
+    policy.authority.capture = vec!["runner".into()];
+    policy.authority.seal = vec!["sealer".into()];
+    let coordinator = Coordinator::open(CoordinatorConfig {
+        policy: Some(policy),
+        ..config(&dir.path().join("coordinator"), "127.0.0.1:0")
+    })
+    .unwrap()
+    .start_server()
+    .unwrap();
+    let node = start_node(
+        "n1",
+        coordinator.listen_addr().unwrap(),
+        &dir.path().join("n1"),
+    );
+    let workload = coordinator
+        .create_workload(&workload_spec(), None, &ctx())
+        .unwrap()
+        .workload_id;
+    let state = Arc::new(Mutex::new(b"state".to_vec()));
+    node.attach_workload(&workload, 0, vec![Arc::new(state_provider(&state))])
+        .unwrap();
+    let mut runner = ctx();
+    runner.roles = vec!["runner".into()];
+    let refused = coordinator.request_capture(&workload, &capture_options("app"), &runner);
+    assert!(matches!(refused, Err(FabricError::PolicyViolation(_))));
+    assert!(coordinator
+        .store
+        .checkpoint_list(Some(&workload))
+        .unwrap()
+        .is_empty());
+    runner.roles.push("sealer".into());
+    coordinator
+        .request_capture(&workload, &capture_options("app"), &runner)
+        .unwrap();
+    node.shutdown();
+    coordinator.shutdown();
+}

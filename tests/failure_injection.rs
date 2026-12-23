@@ -18,8 +18,12 @@ fn tmpdir(tag: &str) -> PathBuf {
 }
 
 fn setup(env: &[(&str, &str)]) -> (CoordProc, NodeProc, PathBuf) {
+    setup_with(env, &[])
+}
+
+fn setup_with(env: &[(&str, &str)], args: &[&str]) -> (CoordProc, NodeProc, PathBuf) {
     let coord_dir = tmpdir("coord");
-    let coord = CoordProc::start(&coord_dir, env);
+    let coord = CoordProc::start_with(&coord_dir, env, args);
     let node_dir = tmpdir("node");
     let node = NodeProc::start("n1", &node_dir, &coord.addr);
     let c = coord.addr.to_string();
@@ -145,10 +149,19 @@ fn restore_interrupted_before_generation_commit() {
     coord.stop();
 }
 
-/// Concurrent captures of the same workload must not double-commit.
+/// Concurrent captures of the same workload must not double-commit. The policy
+/// allows one capture an hour, so exactly one commits even when a client only
+/// gets its turn after the first capture has ended.
 #[test]
 fn concurrent_capture_no_double_commit() {
-    let (mut coord, _node, _node_dir) = setup(&[]);
+    let policy = checkpoint_fabric::policy::PolicySet {
+        min_capture_interval_ms: 3_600_000,
+        ..Default::default()
+    };
+    let policy_file = tmpdir("policy").join("policy.json");
+    std::fs::write(&policy_file, policy.to_canonical_json().unwrap()).unwrap();
+    let args = ["--policy-file", policy_file.to_str().unwrap()];
+    let (mut coord, _node, _node_dir) = setup_with(&[], &args);
     let c = coord.addr.to_string();
     let wid = workload_id(&c);
 

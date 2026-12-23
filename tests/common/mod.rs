@@ -50,10 +50,20 @@ pub fn kill_tree(child: &mut Child) {
 
 /// Spawn the coordinator binary as a real process.
 pub fn spawn_coordinator(data_dir: &Path, port: u16, extra_env: &[(&str, &str)]) -> Child {
+    spawn_coordinator_with(data_dir, port, extra_env, &[])
+}
+
+pub fn spawn_coordinator_with(
+    data_dir: &Path,
+    port: u16,
+    extra_env: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Child {
     let mut cmd = Command::new(BIN);
     cmd.args(["coordinator", "start", "--data-dir"])
         .arg(data_dir)
         .args(["--listen", &format!("127.0.0.1:{port}")])
+        .args(extra_args)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     for (k, v) in extra_env {
@@ -114,8 +124,12 @@ pub struct CoordProc {
 
 impl CoordProc {
     pub fn start(data_dir: &Path, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with(data_dir, extra_env, &[])
+    }
+
+    pub fn start_with(data_dir: &Path, extra_env: &[(&str, &str)], extra_args: &[&str]) -> Self {
         let port = free_port();
-        let child = spawn_coordinator(data_dir, port, extra_env);
+        let child = spawn_coordinator_with(data_dir, port, extra_env, extra_args);
         let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         wait_until("coordinator accepting connections", || {
             RpcClient::connect(&addr).is_ok()

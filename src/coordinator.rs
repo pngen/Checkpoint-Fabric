@@ -650,29 +650,21 @@ impl Coordinator {
     ) -> FabricResult<OperationOutcome> {
         self.policy
             .authorize(&ctx.roles, &self.policy.authority.capture)?;
+        // A capture ends by sealing its checkpoint.
+        self.policy
+            .authorize(&ctx.roles, &self.policy.authority.seal)?;
         failpoints::fire("capture.before_validation")?;
         let workload = self
             .store
             .workload_get(workload_id)?
             .ok_or_else(|| FabricError::WorkloadNotFound(workload_id.to_string()))?;
 
-        let last_seal = self
-            .store
-            .checkpoint_list(Some(workload_id))?
-            .iter()
-            .filter(|c| c.lifecycle.is_restorable())
-            .map(|c| c.seal_ms)
-            .max();
-        capture::validate_capture_request(&workload, options, &self.policy, last_seal, now_ms())?;
+        self.validate_capture(&workload, options)?;
         capture::workload_captureable(&workload, workload.active_node.as_deref())?;
 
         let node = self.pick_capture_node(&workload)?;
         self.settle_workload(workload_id, &node)?;
         let attempt_id = format!("capture-{}-{}", workload_id.to_hex(), Id::random().to_hex());
-        let checkpoint_generation = self
-            .store
-            .checkpoint_max_generation(workload_id)?
-            .saturating_add(1);
         let checkpoint_id = Id::random();
 
         let _live = self.live_attempt(&attempt_id);
@@ -684,6 +676,15 @@ impl Coordinator {
             &node,
             RESERVATION_TTL_MS,
         )?;
+        // Another capture may have ended since the first check. Under the
+        // reservation the answer stays true until this one ends.
+        let checkpoint_generation = self
+            .validate_capture(&workload, options)
+            .and_then(|()| self.store.checkpoint_max_generation(workload_id))
+            .inspect_err(|_| {
+                let _ = self.store.reservation_release(&attempt_id);
+            })?
+            .saturating_add(1);
         self.begin_attempt(
             &attempt_id,
             "capture",
@@ -718,6 +719,17 @@ impl Coordinator {
             );
             e
         })
+    }
+
+    fn validate_capture(&self, workload: &Workload, options: &CaptureOptions) -> FabricResult<()> {
+        let last_seal = self
+            .store
+            .checkpoint_list(Some(&workload.workload_id))?
+            .iter()
+            .filter(|c| c.lifecycle.is_restorable())
+            .map(|c| c.seal_ms)
+            .max();
+        capture::validate_capture_request(workload, options, &self.policy, last_seal, now_ms())
     }
 
     /// Record a reserved attempt. Without its record the reservation would keep
@@ -1702,6 +1714,18 @@ impl Coordinator {
             .store
             .checkpoint_get(checkpoint_id)?
             .ok_or_else(|| FabricError::CheckpointNotFound(checkpoint_id.to_string()))?;
+        if pinned {
+            let workload = self
+                .store
+                .workload_get(&ckpt.workload_id)?
+                .ok_or_else(|| FabricError::WorkloadNotFound(ckpt.workload_id.to_string()))?;
+            if !workload.protection.allow_pin {
+                return Err(FabricError::PolicyViolation(format!(
+                    "workload {} does not allow its checkpoints to be pinned",
+                    workload.workload_id
+                )));
+            }
+        }
         let p = if pinned {
             ProtectionState::Pinned
         } else {
