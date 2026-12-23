@@ -103,6 +103,15 @@ pub fn validate_context_refs(
             }
         }
     }
+    for d in &checkpoint.dependencies {
+        let resolved = || resolved.iter().any(|r| r.object_id.to_hex() == d.identity);
+        if d.kind == "context" && d.required && !resolved() {
+            return Err(FabricError::MissingDependency(format!(
+                "context object {} is required by this checkpoint but was not resolved",
+                d.identity
+            )));
+        }
+    }
     Ok(())
 }
 

@@ -94,7 +94,10 @@ pub trait CaptureProvider: Send + Sync {
     /// Verify the restored state.
     fn verify_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()>;
 
-    /// Deterministically clean up any partially restored state.
+    /// Deterministically clean up any partially restored state of the attempt
+    /// `ctx.attempt_id`. Must do nothing when this provider restored nothing in
+    /// that attempt, or already cleaned it up: the coordinator repeats a cleanup
+    /// until it is confirmed, and also sends it when a restore failed early.
     fn cleanup_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()>;
 
     /// Finalize a successful restore and discard any rollback journal retained
@@ -126,22 +129,26 @@ pub fn write_component_payload(
     let path = comp_dir.join(sanitize(component_id));
 
     let stored = compression::compress_bytes(compression, payload)?;
-    {
-        let mut f = std::fs::File::create(&path)?;
-        f.write_all(&stored)?;
-        f.sync_all()?;
-    }
+    // Two component ids can lead to the same file name ("a/b" and "a_b", or on
+    // Windows "App" and "app"). The second one must not replace the first.
+    write_new(&path, component_id, &stored)?;
     let stored_hash = integrity::sha256_hex(&stored);
     let sidecar_sha = format!("{}.sha256", path.display());
     let sidecar_crc = format!("{}.crc32c", path.display());
-    std::fs::write(&sidecar_sha, format!("{stored_hash}\n"))?;
-    std::fs::write(
-        &sidecar_crc,
-        format!("{:08x}\n", integrity::crc32c(&stored)),
+    write_new(
+        Path::new(&sidecar_sha),
+        component_id,
+        format!("{stored_hash}\n").as_bytes(),
     )?;
-    std::fs::write(
-        integrity_dir.join(format!("{}.sha256", sanitize(component_id))),
-        format!("{}\n", integrity::sha256_hex(payload)),
+    write_new(
+        Path::new(&sidecar_crc),
+        component_id,
+        format!("{:08x}\n", integrity::crc32c(&stored)).as_bytes(),
+    )?;
+    write_new(
+        &integrity_dir.join(format!("{}.sha256", sanitize(component_id))),
+        component_id,
+        format!("{}\n", integrity::sha256_hex(payload)).as_bytes(),
     )?;
 
     Ok(StorageRepresentation {
@@ -191,6 +198,50 @@ pub fn read_component_payload(
     Ok(out)
 }
 
+/// Create a file of a component and sync it. An existing file is an error.
+fn write_new(path: &Path, component_id: &str, bytes: &[u8]) -> FabricResult<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            FabricError::StorageError(format!(
+                "component '{component_id}' cannot be stored as {}: {e}",
+                path.display()
+            ))
+        })?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Replace a file and sync it.
+fn write_synced(path: &Path, bytes: &[u8]) -> FabricResult<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Attempts in which a provider changed its target and that are neither
+/// committed nor cleaned up yet.
+#[derive(Default)]
+struct OpenRestores(Mutex<std::collections::HashSet<String>>);
+
+impl OpenRestores {
+    fn begin(&self, attempt_id: &str) {
+        self.0.lock().unwrap().insert(attempt_id.to_string());
+    }
+
+    fn contains(&self, attempt_id: &str) -> bool {
+        self.0.lock().unwrap().contains(attempt_id)
+    }
+
+    fn end(&self, attempt_id: &str) {
+        self.0.lock().unwrap().remove(attempt_id);
+    }
+}
+
 fn sanitize(s: &str) -> String {
     crate::storage::sanitize_segment(s)
 }
@@ -212,6 +263,7 @@ pub struct ApplicationStateProvider {
     quiesce_hook: Option<HookCallback>,
     resume_hook: Option<HookCallback>,
     cleanup_hook: Option<HookCallback>,
+    open_restores: OpenRestores,
 }
 
 impl ApplicationStateProvider {
@@ -227,6 +279,7 @@ impl ApplicationStateProvider {
             quiesce_hook: None,
             resume_hook: None,
             cleanup_hook: None,
+            open_restores: OpenRestores::default(),
         }
     }
 
@@ -300,7 +353,8 @@ impl CaptureProvider for ApplicationStateProvider {
         self.resume_source(_ctx)
     }
 
-    fn restore(&self, _ctx: &RestoreContext<'_>, payload: &[u8]) -> FabricResult<()> {
+    fn restore(&self, ctx: &RestoreContext<'_>, payload: &[u8]) -> FabricResult<()> {
+        self.open_restores.begin(ctx.attempt_id);
         (self.apply)(payload)
     }
 
@@ -308,10 +362,19 @@ impl CaptureProvider for ApplicationStateProvider {
         Ok(())
     }
 
-    fn cleanup_restore(&self, _ctx: &RestoreContext<'_>) -> FabricResult<()> {
+    fn cleanup_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
+        if !self.open_restores.contains(ctx.attempt_id) {
+            return Ok(());
+        }
         if let Some(hook) = &self.cleanup_hook {
             hook()?;
         }
+        self.open_restores.end(ctx.attempt_id);
+        Ok(())
+    }
+
+    fn commit_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
+        self.open_restores.end(ctx.attempt_id);
         Ok(())
     }
 }
@@ -389,11 +452,22 @@ impl FilesystemProvider {
             })
     }
 
+    /// Several filesystem components may share a restore root, so the name
+    /// depends on the component too.
     fn journal_path(&self, attempt_id: &str) -> FabricResult<PathBuf> {
-        Ok(self.restore_root()?.join(RESTORE_JOURNAL_DIR).join(format!(
-            "{}.json",
-            integrity::sha256_hex(attempt_id.as_bytes())
-        )))
+        self.journal_file(&format!("{attempt_id}\0{}", self.spec.component_id))
+    }
+
+    /// The name used by earlier builds, which depended on the attempt only.
+    fn legacy_journal_path(&self, attempt_id: &str) -> FabricResult<PathBuf> {
+        self.journal_file(attempt_id)
+    }
+
+    fn journal_file(&self, key: &str) -> FabricResult<PathBuf> {
+        Ok(self
+            .restore_root()?
+            .join(RESTORE_JOURNAL_DIR)
+            .join(format!("{}.json", integrity::sha256_hex(key.as_bytes()))))
     }
 
     fn persist_restore_journal(
@@ -437,7 +511,10 @@ impl FilesystemProvider {
         &self,
         attempt_id: &str,
     ) -> FabricResult<Option<FilesystemRestoreJournal>> {
-        let path = self.journal_path(attempt_id)?;
+        let mut path = self.journal_path(attempt_id)?;
+        if !path.exists() {
+            path = self.legacy_journal_path(attempt_id)?;
+        }
         if !path.exists() {
             return Ok(None);
         }
@@ -446,6 +523,22 @@ impl FilesystemProvider {
             FabricError::CleanupFailure(format!("invalid durable restore journal: {e}"))
         })?;
         Ok(Some(journal))
+    }
+
+    /// The name under which a file is stored. A lossy name would be restored as
+    /// another file.
+    fn portable_name(path: &Path) -> FabricResult<String> {
+        let name = path.to_str().ok_or_else(|| {
+            FabricError::CaptureProviderFailure(format!(
+                "file name {} is not valid Unicode",
+                path.display()
+            ))
+        })?;
+        Ok(if cfg!(windows) {
+            name.replace('\\', "/")
+        } else {
+            name.to_string()
+        })
     }
 
     fn checked_restore_relative(path: &str) -> FabricResult<PathBuf> {
@@ -469,7 +562,10 @@ impl FilesystemProvider {
     }
 
     fn remove_restore_journal(&self, attempt_id: &str) -> FabricResult<()> {
-        let path = self.journal_path(attempt_id)?;
+        let mut path = self.journal_path(attempt_id)?;
+        if !path.exists() {
+            path = self.legacy_journal_path(attempt_id)?;
+        }
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
@@ -518,30 +614,36 @@ impl CaptureProvider for FilesystemProvider {
                     for entry in std::fs::read_dir(&d)? {
                         let entry = entry?;
                         let path = entry.path();
+                        if d == *p && entry.file_name() == RESTORE_JOURNAL_DIR {
+                            // Rollback data of a restore, refused at restore.
+                            continue;
+                        }
                         let ft = entry.file_type()?;
                         if ft.is_dir() {
                             stack.push(path);
                         } else if ft.is_file() {
-                            let rel = path
-                                .strip_prefix(p)
-                                .map_err(|_| {
-                                    FabricError::CaptureProviderFailure("strip_prefix".into())
-                                })?
-                                .to_string_lossy()
-                                .replace('\\', "/");
+                            let rel = path.strip_prefix(p).map_err(|_| {
+                                FabricError::CaptureProviderFailure("strip_prefix".into())
+                            })?;
+                            let rel = Self::portable_name(rel)?;
                             entries.push((rel, std::fs::read(&path)?));
                         }
                     }
                 }
             } else if p.is_file() {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| p.to_string_lossy().to_string());
+                let name = Self::portable_name(p.file_name().map_or(p.as_path(), Path::new))?;
                 entries.push((name, std::fs::read(p)?));
             }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
+        // A restore refuses two files for one destination. Such a checkpoint
+        // must not be created in the first place.
+        if let Some(pair) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(FabricError::CaptureProviderFailure(format!(
+                "two filesystem sources contain the same relative path {}",
+                pair[0].0
+            )));
+        }
         let payload = serde_json::to_vec(&entries)?;
         Ok(payload)
     }
@@ -644,7 +746,9 @@ impl CaptureProvider for FilesystemProvider {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&dest, bytes)?;
+            // The rollback journal is dropped when the restore commits, so the
+            // files have to be on the disk before.
+            write_synced(&dest, bytes)?;
         }
         Ok(())
     }
@@ -654,9 +758,19 @@ impl CaptureProvider for FilesystemProvider {
     }
 
     fn cleanup_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
-        let memory_journal = self.restore_journals.lock().unwrap().remove(ctx.attempt_id);
-        let Some(mut journal) = memory_journal.or(self.load_restore_journal(ctx.attempt_id)?)
-        else {
+        // Removed from memory only at the end: a cleanup that fails halfway is
+        // repeated.
+        let memory_journal = self
+            .restore_journals
+            .lock()
+            .unwrap()
+            .get(ctx.attempt_id)
+            .cloned();
+        let journal = match memory_journal {
+            Some(journal) => Some(journal),
+            None => self.load_restore_journal(ctx.attempt_id)?,
+        };
+        let Some(mut journal) = journal else {
             return Ok(());
         };
         let root = self.restore_root()?;
@@ -667,7 +781,7 @@ impl CaptureProvider for FilesystemProvider {
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::write(&path, bytes)?;
+                    write_synced(&path, bytes)?;
                 }
                 None => {
                     if path.exists() {
@@ -687,6 +801,7 @@ impl CaptureProvider for FilesystemProvider {
             }
         }
         self.remove_restore_journal(ctx.attempt_id)?;
+        self.restore_journals.lock().unwrap().remove(ctx.attempt_id);
         if journal.root_created && root.exists() {
             remove_directory_if_empty(root)?;
         }
@@ -753,7 +868,12 @@ impl CaptureProvider for ProcessMetadataProvider {
     fn capture(&self, ctx: &CaptureContext<'_>) -> FabricResult<Vec<u8>> {
         let mut env_keys = Vec::new();
         let mut env_allowlisted = HashMap::new();
-        for (k, v) in std::env::vars() {
+        // Values that are not valid Unicode must not end the capture.
+        for (k, v) in std::env::vars_os() {
+            let (k, v) = (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            );
             if self.env_allowlist.contains(&k) {
                 env_allowlisted.insert(k, v);
             } else if k.starts_with("CF_") || k.starts_with("CHECKPOINTFABRIC_") {
@@ -763,7 +883,10 @@ impl CaptureProvider for ProcessMetadataProvider {
         env_keys.sort();
         let snap = ProcessSnapshot {
             pid: std::process::id(),
-            command: std::env::args().collect::<Vec<_>>().join(" "),
+            command: std::env::args_os()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" "),
             workload_id: ctx.workload_id.to_hex(),
             captured_at_ms: crate::time::now_ms(),
             env_keys,
@@ -812,6 +935,7 @@ pub struct MemoryRegionProvider {
     /// Logical name -> current bytes (snapshot on demand).
     pub regions: Arc<std::sync::Mutex<Vec<Region>>>,
     pub target_regions: Arc<std::sync::Mutex<Vec<Region>>>,
+    open_restores: OpenRestores,
 }
 
 impl MemoryRegionProvider {
@@ -820,6 +944,7 @@ impl MemoryRegionProvider {
             spec,
             regions: Arc::new(std::sync::Mutex::new(Vec::new())),
             target_regions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            open_restores: OpenRestores::default(),
         }
     }
 
@@ -866,9 +991,10 @@ impl CaptureProvider for MemoryRegionProvider {
         Ok(())
     }
 
-    fn restore(&self, _ctx: &RestoreContext<'_>, payload: &[u8]) -> FabricResult<()> {
+    fn restore(&self, ctx: &RestoreContext<'_>, payload: &[u8]) -> FabricResult<()> {
         let entries: Vec<(String, Vec<u8>)> = serde_json::from_slice(payload)
             .map_err(|e| FabricError::RestoreFailure(format!("bad memory payload: {e}")))?;
+        self.open_restores.begin(ctx.attempt_id);
         let mut target = self.target_regions.lock().unwrap();
         target.clear();
         target.extend(entries);
@@ -880,9 +1006,15 @@ impl CaptureProvider for MemoryRegionProvider {
     }
 
     fn cleanup_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
-        let mut target = self.target_regions.lock().unwrap();
-        target.clear();
-        let _ = ctx;
+        if self.open_restores.contains(ctx.attempt_id) {
+            self.target_regions.lock().unwrap().clear();
+            self.open_restores.end(ctx.attempt_id);
+        }
+        Ok(())
+    }
+
+    fn commit_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
+        self.open_restores.end(ctx.attempt_id);
         Ok(())
     }
 }
@@ -893,6 +1025,7 @@ pub struct CustomProvider {
     capture_fn: CaptureCallback,
     restore_fn: RestoreCallback,
     cleanup_fn: HookCallback,
+    open_restores: OpenRestores,
 }
 
 impl CustomProvider {
@@ -906,6 +1039,7 @@ impl CustomProvider {
             capture_fn: Box::new(capture_fn),
             restore_fn: Box::new(restore_fn),
             cleanup_fn: Box::new(|| Ok(())),
+            open_restores: OpenRestores::default(),
         }
     }
 
@@ -953,7 +1087,8 @@ impl CaptureProvider for CustomProvider {
         Ok(())
     }
 
-    fn restore(&self, _ctx: &RestoreContext<'_>, payload: &[u8]) -> FabricResult<()> {
+    fn restore(&self, ctx: &RestoreContext<'_>, payload: &[u8]) -> FabricResult<()> {
+        self.open_restores.begin(ctx.attempt_id);
         (self.restore_fn)(payload)
     }
 
@@ -961,8 +1096,17 @@ impl CaptureProvider for CustomProvider {
         Ok(())
     }
 
-    fn cleanup_restore(&self, _ctx: &RestoreContext<'_>) -> FabricResult<()> {
-        (self.cleanup_fn)()
+    fn cleanup_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
+        if self.open_restores.contains(ctx.attempt_id) {
+            (self.cleanup_fn)()?;
+            self.open_restores.end(ctx.attempt_id);
+        }
+        Ok(())
+    }
+
+    fn commit_restore(&self, ctx: &RestoreContext<'_>) -> FabricResult<()> {
+        self.open_restores.end(ctx.attempt_id);
+        Ok(())
     }
 }
 

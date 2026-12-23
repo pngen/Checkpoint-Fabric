@@ -291,14 +291,34 @@ impl Store {
 
     // ---------------- policies ----------------
 
+    /// Store a policy version. An active policy replaces the one that was active
+    /// before it, whatever their version numbers are.
     pub fn policy_insert(&self, policy: &PolicySet, active: bool) -> FabricResult<()> {
-        let conn = self.inner.lock().unwrap();
-        conn.execute(
+        let mut conn = self.inner.lock().unwrap();
+        let tx = conn.transaction()?;
+        if active {
+            tx.execute("UPDATE policies SET active=0", [])?;
+        }
+        tx.execute(
             "INSERT INTO policies(version,json,active) VALUES(?1,?2,?3)
              ON CONFLICT(version) DO UPDATE SET json=excluded.json, active=excluded.active",
             params![policy.version, policy.to_canonical_json()?, active as i32],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// The policy in force: the active one, else the highest version.
+    pub fn policy_active(&self) -> FabricResult<Option<PolicySet>> {
+        let conn = self.inner.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT json FROM policies ORDER BY active DESC, version DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| PolicySet::from_json(&j)).transpose()
     }
 
     pub fn policy_versions(&self) -> FabricResult<Vec<u32>> {
@@ -1165,13 +1185,18 @@ impl Store {
     }
 
     pub fn checkpoint_set_protection(&self, id: &Id, p: ProtectionState) -> FabricResult<()> {
+        let eligibility = match p {
+            ProtectionState::None => RetirementEligibility::Eligible,
+            ProtectionState::Protected => RetirementEligibility::Protected,
+            ProtectionState::Pinned => RetirementEligibility::Pinned,
+        };
         let conn = self.inner.lock().unwrap();
         conn.execute(
             "UPDATE checkpoints SET protection=?2, retirement_eligibility=?3 WHERE id=?1",
             params![
                 id.to_hex(),
                 serde_json::to_string(&p)?,
-                serde_json::to_string(&RetirementEligibility::Protected)?
+                serde_json::to_string(&eligibility)?
             ],
         )?;
         Ok(())
@@ -1243,6 +1268,34 @@ impl Store {
                 serde_json::to_string(&locations)?,
                 locations.len() as i64
             ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record whether the replica on `node` passed its last full verification.
+    pub fn checkpoint_set_location_verified(
+        &self,
+        id: &Id,
+        node: &str,
+        verified: bool,
+    ) -> FabricResult<()> {
+        let mut conn = self.inner.lock().unwrap();
+        let tx = conn.transaction()?;
+        let locations_json: String = tx.query_row(
+            "SELECT locations FROM checkpoints WHERE id=?1",
+            [id.to_hex()],
+            |r| r.get(0),
+        )?;
+        let mut locations: Vec<crate::checkpoint::DurableLocation> =
+            serde_json::from_str(&locations_json)
+                .map_err(|e| FabricError::Internal(e.to_string()))?;
+        for location in locations.iter_mut().filter(|l| l.node == node) {
+            location.verified = verified;
+        }
+        tx.execute(
+            "UPDATE checkpoints SET locations=?2 WHERE id=?1",
+            params![id.to_hex(), serde_json::to_string(&locations)?],
         )?;
         tx.commit()?;
         Ok(())
@@ -1589,9 +1642,18 @@ impl Store {
         let mut locations: Vec<crate::checkpoint::DurableLocation> =
             serde_json::from_str(&locations_json)
                 .map_err(|e| FabricError::Internal(e.to_string()))?;
-        let verified = locations
+        let own: Vec<_> = locations
             .iter()
-            .any(|l| (Path::new(&l.path) == commit || l.node == node) && l.verified);
+            .filter(|l| Path::new(&l.path) == commit || l.node == node)
+            .collect();
+        if let [only] = own[..] {
+            if only.node == node && Path::new(&only.path) == commit {
+                // Already bound. Every heartbeat reports every checkpoint, so
+                // this must not cost a synchronous write each time.
+                return Ok(());
+            }
+        }
+        let verified = own.iter().any(|l| l.verified);
         locations.retain(|l| Path::new(&l.path) != commit && l.node != node);
         locations.push(crate::checkpoint::DurableLocation {
             node: node.to_string(),
@@ -1610,6 +1672,15 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// ACTIVE nodes whose heartbeat is older than `stale_before_ms`.
+    pub fn nodes_overdue(&self, stale_before_ms: u64) -> FabricResult<Vec<String>> {
+        let conn = self.inner.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT id FROM nodes WHERE status='ACTIVE' AND last_heartbeat_ms < ?1")?;
+        let rows = stmt.query_map([stale_before_ms as i64], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Mark nodes whose heartbeat is older than `stale_before_ms` as STALE.
@@ -1714,6 +1785,40 @@ impl Store {
         Ok(row)
     }
 
+    /// Move the expiry of an active reservation, for an operation that is still
+    /// running.
+    pub fn reservation_extend(&self, id: &str, expires_ms: u64) -> FabricResult<()> {
+        let conn = self.inner.lock().unwrap();
+        conn.execute(
+            "UPDATE reservations SET expires_ms=?2 WHERE id=?1 AND state='ACTIVE'",
+            params![id, expires_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Release the reservations of operations that no longer exist: everything
+    /// without an active attempt. Only valid while no operation runs.
+    pub fn reservations_release_orphans(&self) -> FabricResult<u64> {
+        let conn = self.inner.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE reservations SET state='RELEASED' WHERE state='ACTIVE'
+             AND id NOT IN (SELECT id FROM attempts WHERE state='ACTIVE')",
+            [],
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Number of active reservations that expired before `before_ms`.
+    pub fn reservations_overdue(&self, before_ms: u64) -> FabricResult<u64> {
+        let conn = self.inner.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM reservations WHERE state='ACTIVE' AND expires_ms < ?1",
+            [before_ms as i64],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
     pub fn reservations_expire(&self, before_ms: u64) -> FabricResult<u64> {
         let conn = self.inner.lock().unwrap();
         let n = conn.execute(
@@ -1813,6 +1918,18 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(n > 0)
+    }
+
+    /// Keys of `kind` that reached the state `open` but not yet the state `closed`.
+    pub fn journal_open(&self, kind: &str, open: &str, closed: &str) -> FabricResult<Vec<String>> {
+        let conn = self.inner.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT key FROM journal j WHERE kind=?1 AND state=?2 AND NOT EXISTS(
+                SELECT 1 FROM journal c WHERE c.kind=j.kind AND c.key=j.key AND c.state=?3)
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![kind, open, closed], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// All journal states for a (kind, key) pair, ordered by sequence.

@@ -10,6 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,7 @@ use crate::providers::{
     read_component_payload, write_component_payload, CaptureContext, CaptureProvider,
     ProviderRegistry, ProviderSpec, QuiesceOutcome, RestoreContext,
 };
-use crate::storage::{LocalStorage, StorageBackend};
+use crate::storage::{remove_dir, LocalStorage, StorageBackend};
 use crate::time::now_ms;
 use crate::transport::{RequestHandler, RpcClient, Server};
 
@@ -84,6 +85,24 @@ pub struct AttachedWorkload {
 
 type PendingRestore = (Id, Id, Vec<String>);
 
+/// Marks an attempt as running on this node until it is dropped, also after a
+/// panic.
+struct RunningAttempt {
+    set: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for RunningAttempt {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// Consecutive heartbeat failures after which a node stops.
+const MAX_HEARTBEAT_FAILURES: u32 = 10;
+/// Limit for the answer to a heartbeat or registration.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The node runtime.
 pub struct NodeRuntime {
     pub node_id: String,
@@ -103,6 +122,11 @@ pub struct NodeRuntime {
     fetch_tokens: Mutex<HashMap<(Id, String), u64>>,
     staging_leases: Arc<Mutex<HashMap<PathBuf, u64>>>,
     quiesced_captures: Mutex<HashMap<String, Id>>,
+    /// Attempts whose capture, restore or replication is being executed. The
+    /// coordinator may have given up on one of them already.
+    running_attempts: Arc<Mutex<HashSet<String>>>,
+    /// Set when the node stopped because it lost its coordinator.
+    lost_coordinator: AtomicBool,
     pending_restores: Mutex<HashMap<String, PendingRestore>>,
 }
 
@@ -162,6 +186,8 @@ impl NodeRuntime {
                 fetch_tokens: Mutex::new(HashMap::new()),
                 staging_leases: Arc::new(Mutex::new(HashMap::new())),
                 quiesced_captures: Mutex::new(HashMap::new()),
+                running_attempts: Arc::new(Mutex::new(HashSet::new())),
+                lost_coordinator: AtomicBool::new(false),
                 pending_restores: Mutex::new(HashMap::new()),
             }
         });
@@ -179,62 +205,36 @@ impl NodeRuntime {
         });
         *this.serve_thread.lock().unwrap() = Some(serve_handle);
 
-        let hb_cfg = this.config.clone();
-        let hb_stop = this.stop.clone();
-        let hb_epoch = this.coordinator_epoch.clone();
-        let hb_coord = this.coordinator.clone();
-        let hb_attached = this.attached.clone();
-        let hb_node_id = this.node_id.clone();
-        let hb_boot_id = this.boot_id.clone();
-        let hb_storage = this.storage.clone();
-        let hb_staging_leases = this.staging_leases.clone();
-        let hb_staging_ttl_ms = this.config.staging_ttl_ms;
-        let hb_heartbeat_ms = this.config.heartbeat_ms;
-        let hb_providers = this.providers.clone();
+        let weak = Arc::downgrade(&this);
+        let stop = this.stop.clone();
         let handle = std::thread::spawn(move || {
             let mut consecutive_failures: u32 = 0;
             let mut tick: u64 = 0;
-            loop {
-                if hb_stop.load(Ordering::SeqCst) {
+            while !stop.load(Ordering::SeqCst) {
+                let Some(node) = weak.upgrade() else {
                     return;
-                }
-                let ok = heartbeat_tick(
-                    &hb_node_id,
-                    &hb_boot_id,
-                    &hb_epoch,
-                    &hb_coord,
-                    &hb_attached,
-                    &hb_cfg.resources,
-                    &hb_providers,
-                    &hb_storage,
-                );
-                if ok {
+                };
+                if node.heartbeat() {
                     consecutive_failures = 0;
                 } else {
                     consecutive_failures += 1;
-                    if consecutive_failures >= 10 {
+                    if consecutive_failures >= MAX_HEARTBEAT_FAILURES {
                         log::error!(
-                            "node {hb_node_id} lost contact with coordinator; shutting down"
+                            "node {} lost contact with coordinator; shutting down",
+                            node.node_id
                         );
-                        hb_stop.store(true, Ordering::SeqCst);
+                        node.lost_coordinator.store(true, Ordering::SeqCst);
+                        stop.store(true, Ordering::SeqCst);
                         return;
                     }
                 }
                 tick += 1;
                 if tick % 10 == 0 {
-                    let keep: HashSet<PathBuf> = {
-                        let leases = hb_staging_leases.lock().unwrap();
-                        leases.keys().cloned().collect()
-                    };
-                    if let Ok(removed) =
-                        hb_storage.recover_partial_older_than(&keep, hb_staging_ttl_ms)
-                    {
-                        if !removed.is_empty() {
-                            log::info!("staging sweep removed {} stale directories", removed.len());
-                        }
-                    }
+                    node.sweep_staging();
                 }
-                std::thread::sleep(std::time::Duration::from_millis(hb_heartbeat_ms));
+                let interval = Duration::from_millis(node.config.heartbeat_ms);
+                drop(node);
+                pause(&stop, interval);
             }
         });
         *this.heartbeat_thread.lock().unwrap() = Some(handle);
@@ -249,6 +249,29 @@ impl NodeRuntime {
     /// Shared stop flag (for graceful shutdown drivers).
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         self.stop.clone()
+    }
+
+    /// Whether the node stopped because it lost contact with its coordinator.
+    pub fn lost_coordinator(&self) -> bool {
+        self.lost_coordinator.load(Ordering::SeqCst)
+    }
+
+    fn sweep_staging(&self) {
+        let keep: HashSet<PathBuf> = self
+            .staging_leases
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        if let Ok(removed) = self
+            .storage
+            .recover_partial_older_than(&keep, self.config.staging_ttl_ms)
+        {
+            if !removed.is_empty() {
+                log::info!("staging sweep removed {} stale directories", removed.len());
+            }
+        }
     }
 
     fn register_with_retries(&self) -> FabricResult<()> {
@@ -270,7 +293,10 @@ impl NodeRuntime {
     }
 
     fn register_once(&self) -> FabricResult<u64> {
-        let mut client = RpcClient::connect(&self.config.coordinator_addr)?;
+        // Scaled with the heartbeat, so that a node with a short interval also
+        // notices a lost coordinator quickly.
+        let limit = Duration::from_millis(self.config.heartbeat_ms.clamp(500, 5_000));
+        let mut client = RpcClient::connect_timeout(&self.config.coordinator_addr, limit)?;
         let req = protocol::NodeRegisterRequest {
             node_id: self.node_id.clone(),
             listen_addr: self
@@ -285,7 +311,8 @@ impl NodeRuntime {
             committed_checkpoints: self.storage.enumerate_committed()?,
             coordinator_epoch: self.coordinator_epoch.load(Ordering::SeqCst),
         };
-        let resp: protocol::NodeRegisterResponse = client.call_json(Op::NodeRegister, &req)?;
+        let resp: protocol::NodeRegisterResponse =
+            client.call_json_timeout(Op::NodeRegister, &req, HEARTBEAT_TIMEOUT)?;
         // Adopt the coordinator's epoch even on rejection so retries carry a
         // current epoch (the coordinator increments its epoch on every start).
         self.coordinator_epoch
@@ -298,6 +325,96 @@ impl NodeRuntime {
                 resp.error.unwrap_or_else(|| "registration rejected".into()),
             ))
         }
+    }
+
+    /// Register again after the coordinator was lost, restarted, or declared
+    /// this node stale.
+    fn register_again(&self) -> bool {
+        let known = self.coordinator_epoch.load(Ordering::SeqCst);
+        let mut result = self.register_once();
+        if result.is_err() && self.coordinator_epoch.load(Ordering::SeqCst) != known {
+            // A restarted coordinator refuses the old epoch and names its own.
+            result = self.register_once();
+        }
+        match result {
+            Ok(epoch) => {
+                log::info!("node {} registered again (epoch {epoch})", self.node_id);
+                true
+            }
+            Err(e) => {
+                log::warn!("registration failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Send one heartbeat, after a new registration when one is needed. Returns
+    /// whether the coordinator accepted it.
+    fn heartbeat(&self) -> bool {
+        let connected = self.coordinator.lock().unwrap().is_some();
+        if !connected && !self.register_again() {
+            return false;
+        }
+        let mut guard = self.coordinator.lock().unwrap();
+        let Some(client) = guard.as_mut() else {
+            return false;
+        };
+        let sent: HashMap<Id, AttachedWorkload> = self.attached.lock().unwrap().clone();
+        let req = protocol::NodeHeartbeatRequest {
+            node_id: self.node_id.clone(),
+            boot_id: self.boot_id.clone(),
+            coordinator_epoch: self.coordinator_epoch.load(Ordering::SeqCst),
+            workloads: sent
+                .iter()
+                .map(|(wid, w)| protocol::HeartbeatWorkload {
+                    workload_id: *wid,
+                    fence_token: w.fence_token.clone(),
+                    execution_epoch: w.execution_epoch,
+                })
+                .collect(),
+            resources: self.config.resources.clone(),
+            committed_checkpoints: self.storage.enumerate_committed().unwrap_or_default(),
+            provider_versions: self.providers.provider_versions(),
+        };
+        let resp: FabricResult<protocol::NodeHeartbeatResponse> =
+            client.call_json_timeout(Op::NodeHeartbeat, &req, HEARTBEAT_TIMEOUT);
+        let resp = match resp {
+            Ok(resp) if resp.ok => resp,
+            Ok(resp) => {
+                log::warn!(
+                    "heartbeat refused: {}",
+                    resp.error.as_deref().unwrap_or("no reason given")
+                );
+                *guard = None;
+                return false;
+            }
+            Err(e) => {
+                log::warn!("heartbeat failed: {e}");
+                *guard = None;
+                return false;
+            }
+        };
+        drop(guard);
+        let mut attached = self.attached.lock().unwrap();
+        for wid in &resp.stale_workloads {
+            // The answer is about the authority that was sent. A restore may
+            // have installed a newer one in the meantime.
+            let unchanged = match (attached.get(wid), sent.get(wid)) {
+                (Some(now), Some(then)) => {
+                    now.fence_token == then.fence_token
+                        && now.execution_epoch == then.execution_epoch
+                }
+                _ => false,
+            };
+            if unchanged {
+                attached.remove(wid);
+                log::warn!(
+                    "workload {wid} fence revoked; detached from node {}",
+                    self.node_id
+                );
+            }
+        }
+        true
     }
 
     // ================= workload attachment =================
@@ -314,9 +431,10 @@ impl NodeRuntime {
             self.providers.register(*workload_id, p);
         }
         let mut guard = self.coordinator.lock().unwrap();
-        let client = guard
-            .as_mut()
-            .ok_or_else(|| FabricError::Internal("not connected to coordinator".into()))?;
+        let Some(client) = guard.as_mut() else {
+            self.providers.remove_workload(workload_id);
+            return Err(FabricError::Internal("not connected to coordinator".into()));
+        };
         let req = protocol::WorkloadAttachRequest {
             workload_id: *workload_id,
             node: self.node_id.clone(),
@@ -324,7 +442,9 @@ impl NodeRuntime {
             providers: specs,
             fence_epoch,
         };
-        let resp: protocol::WorkloadAttachResponse = client.call_json(Op::WorkloadAttach, &req)?;
+        let resp: FabricResult<protocol::WorkloadAttachResponse> =
+            client.call_json(Op::WorkloadAttach, &req);
+        let resp = resp.inspect_err(|_| self.providers.remove_workload(workload_id))?;
         if !resp.accepted {
             self.providers.remove_workload(workload_id);
             return Err(FabricError::FencingFailure(
@@ -469,6 +589,53 @@ impl NodeRuntime {
         self.staging_leases.lock().unwrap().remove(path);
     }
 
+    /// Lease a new, empty staging directory for an attempt.
+    fn create_staging(&self, attempt_id: &str) -> FabricResult<PathBuf> {
+        let staging = self.storage.staging_dir(attempt_id);
+        self.lease_staging(&staging);
+        let created = (|| -> FabricResult<()> {
+            remove_dir(&staging)?;
+            for dir in ["components", "integrity", "journal"] {
+                std::fs::create_dir_all(staging.join(dir))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = created {
+            self.drop_staging(&staging);
+            return Err(e);
+        }
+        Ok(staging)
+    }
+
+    /// Delete a staging directory and end its lease.
+    fn drop_staging(&self, staging: &Path) {
+        if let Err(e) = remove_dir(staging) {
+            log::warn!("{} is left to the staging sweep: {e}", staging.display());
+        }
+        self.release_staging(staging);
+    }
+
+    fn run_attempt(&self, attempt_id: &str) -> FabricResult<RunningAttempt> {
+        if !self
+            .running_attempts
+            .lock()
+            .unwrap()
+            .insert(attempt_id.to_string())
+        {
+            return Err(FabricError::Internal(format!(
+                "attempt {attempt_id} is already running on this node"
+            )));
+        }
+        Ok(RunningAttempt {
+            set: self.running_attempts.clone(),
+            id: attempt_id.to_string(),
+        })
+    }
+
+    fn attempt_is_running(&self, attempt_id: &str) -> bool {
+        self.running_attempts.lock().unwrap().contains(attempt_id)
+    }
+
     // ================= capture =================
 
     fn do_capture(
@@ -486,14 +653,8 @@ impl NodeRuntime {
             );
         }
 
-        let staging = self.storage.staging_dir(&req.attempt_id);
-        self.lease_staging(&staging);
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging)?;
-        }
-        std::fs::create_dir_all(staging.join("components"))?;
-        std::fs::create_dir_all(staging.join("integrity"))?;
-        std::fs::create_dir_all(staging.join("journal"))?;
+        let _running = self.run_attempt(&req.attempt_id)?;
+        let staging = self.create_staging(&req.attempt_id)?;
 
         let mut prepared: Vec<Arc<dyn CaptureProvider>> = Vec::new();
         let mut captured: Vec<ComponentEntry> = Vec::new();
@@ -594,16 +755,26 @@ impl NodeRuntime {
         if let Err(e) = result {
             // Clean abort: resume quiesced providers, drop staging.
             for p in prepared.iter().rev() {
-                let _ = p.abort_capture(&CaptureContext {
+                if let Err(e) = p.abort_capture(&CaptureContext {
                     workload_id: req.workload_id,
                     attempt_id: &req.attempt_id,
                     staging_dir: &staging,
                     compression: &req.compression,
                     quiescence: req.quiescence,
-                });
+                }) {
+                    // The coordinator asks for a resume next. It must find that
+                    // there is still something to resume.
+                    log::warn!(
+                        "component '{}' was not resumed after a failed capture: {e}",
+                        p.spec().component_id
+                    );
+                    self.quiesced_captures
+                        .lock()
+                        .unwrap()
+                        .insert(req.attempt_id.clone(), req.workload_id);
+                }
             }
-            let _ = std::fs::remove_dir_all(&staging);
-            self.release_staging(&staging);
+            self.drop_staging(&staging);
             return Ok(protocol::NodeCaptureResult {
                 attempt_id: req.attempt_id.clone(),
                 ok: false,
@@ -720,6 +891,14 @@ impl NodeRuntime {
                     execution_epoch,
                 },
             );
+        } else if self.attempt_is_running(&req.attempt_id) {
+            // The coordinator gave up waiting. The source is quiesced until the
+            // capture ends, so the resume has to come again.
+            return Ok(protocol::NodeResumeResult {
+                attempt_id: req.attempt_id.clone(),
+                ok: false,
+                error: Some("the capture is still running".into()),
+            });
         } else if self
             .quiesced_captures
             .lock()
@@ -767,6 +946,13 @@ impl NodeRuntime {
                 }
             }
         }
+        if !authority_transfer && first_err.is_some() {
+            // Not resumed yet, so a repeated request must not be a no-op.
+            self.quiesced_captures
+                .lock()
+                .unwrap()
+                .insert(req.attempt_id.clone(), req.workload_id);
+        }
         if authority_transfer && first_err.is_none() {
             self.pending_restores
                 .lock()
@@ -786,6 +972,7 @@ impl NodeRuntime {
         &self,
         req: &protocol::NodeRestoreRequest,
     ) -> FabricResult<protocol::NodeRestoreResult> {
+        let _running = self.run_attempt(&req.attempt_id)?;
         failpoints::fire("restore.node.before_apply")?;
         // Integrity-first: verify the local replica before applying anything.
         let commit = self.storage.commit_dir(&req.checkpoint_id);
@@ -989,7 +1176,6 @@ impl NodeRuntime {
                 })
             }
         };
-        let parsed = crate::manifest::parse(&manifest_bytes)?;
         let digest = integrity::sha256_hex(&manifest_bytes);
         let stored_digest = std::fs::read_to_string(commit.join("manifest.digest"))
             .map(|s| s.trim().to_string())
@@ -1002,6 +1188,9 @@ impl NodeRuntime {
                 manifest_digest: None,
             });
         }
+        // Parsed only now: a damaged manifest is a result of the verification
+        // and not a failure of the request.
+        let parsed = crate::manifest::parse(&manifest_bytes)?;
         let mut failed: Option<String> = None;
         for c in &parsed.components {
             let path =
@@ -1046,11 +1235,25 @@ impl NodeRuntime {
         let mut removed_paths = Vec::new();
         let mut removed_checkpoints = Vec::new();
         let mut error = None;
+        let targets = req.restore_attempts.iter().map(|t| &t.attempt_id);
+        if let Some(attempt) = req
+            .staging_attempts
+            .iter()
+            .chain(targets)
+            .find(|attempt| self.attempt_is_running(attempt))
+        {
+            // Cleaned up now, the attempt would write to its target afterwards.
+            return Ok(protocol::NodeCleanupResult {
+                removed_paths,
+                removed_checkpoints,
+                error: Some(format!("attempt {attempt} is still running")),
+            });
+        }
         for attempt in &req.staging_attempts {
             let p = self.storage.staging_dir(attempt);
             self.release_staging(&p);
             if p.exists() {
-                match std::fs::remove_dir_all(&p) {
+                match remove_dir(&p) {
                     Ok(()) => removed_paths.push(p.to_string_lossy().to_string()),
                     Err(e) => error = Some(format!("cleanup attempt {attempt}: {e}")),
                 }
@@ -1064,7 +1267,7 @@ impl NodeRuntime {
             }
             if p.exists() {
                 self.release_staging(&p);
-                match std::fs::remove_dir_all(&p) {
+                match remove_dir(&p) {
                     Ok(()) => removed_paths.push(sp.clone()),
                     Err(e) => error = Some(format!("cleanup {sp}: {e}")),
                 }
@@ -1143,6 +1346,35 @@ impl NodeRuntime {
         &self,
         req: &protocol::NodeReplicateRequest,
     ) -> FabricResult<protocol::NodeReplicateResult> {
+        let _running = self.run_attempt(&req.attempt_id)?;
+        if self.storage.has_committed(&req.checkpoint_id) {
+            // The answer to an earlier request may have been lost.
+            let present = self.do_verify(&protocol::NodeVerifyRequest {
+                checkpoint_id: req.checkpoint_id,
+                expected_manifest_digest: req.expected_manifest_digest.clone(),
+                coordinator_epoch: req.coordinator_epoch,
+            })?;
+            if present.ok {
+                let commit = self.storage.commit_dir(&req.checkpoint_id);
+                return Ok(protocol::NodeReplicateResult {
+                    attempt_id: req.attempt_id.clone(),
+                    ok: true,
+                    error: None,
+                    path: Some(commit.to_string_lossy().to_string()),
+                });
+            }
+        }
+        let result = self.fetch_replica(req);
+        if !matches!(&result, Ok(r) if r.ok) {
+            self.drop_staging(&self.storage.staging_dir(&req.attempt_id));
+        }
+        result
+    }
+
+    fn fetch_replica(
+        &self,
+        req: &protocol::NodeReplicateRequest,
+    ) -> FabricResult<protocol::NodeReplicateResult> {
         let from_addr: SocketAddr = req
             .from_addr
             .parse()
@@ -1181,14 +1413,7 @@ impl NodeRuntime {
             ));
         }
 
-        let staging = self.storage.staging_dir(&req.attempt_id);
-        self.lease_staging(&staging);
-        if staging.exists() {
-            std::fs::remove_dir_all(&staging)?;
-        }
-        std::fs::create_dir_all(staging.join("components"))?;
-        std::fs::create_dir_all(staging.join("integrity"))?;
-        std::fs::create_dir_all(staging.join("journal"))?;
+        let staging = self.create_staging(&req.attempt_id)?;
         std::fs::write(staging.join("manifest"), &manifest_bytes)?;
         std::fs::write(
             staging.join("manifest.digest"),
@@ -1200,8 +1425,6 @@ impl NodeRuntime {
         )?;
 
         if mresp.components != manifest.components {
-            let _ = std::fs::remove_dir_all(&staging);
-            self.release_staging(&staging);
             return Ok(protocol::NodeReplicateResult {
                 attempt_id: req.attempt_id.clone(),
                 ok: false,
@@ -1216,8 +1439,6 @@ impl NodeRuntime {
             if safe_component != c.component_id
                 || c.storage_representation.relative_path != expected_relative
             {
-                let _ = std::fs::remove_dir_all(&staging);
-                self.release_staging(&staging);
                 return Ok(protocol::NodeReplicateResult {
                     attempt_id: req.attempt_id.clone(),
                     ok: false,
@@ -1242,8 +1463,6 @@ impl NodeRuntime {
                 let chunk: protocol::FetchChunkResponse =
                     peer.call_json(Op::FetchComponent, &creq)?;
                 if !chunk.ok {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    self.release_staging(&staging);
                     return Ok(protocol::NodeReplicateResult {
                         attempt_id: req.attempt_id.clone(),
                         ok: false,
@@ -1252,8 +1471,6 @@ impl NodeRuntime {
                     });
                 }
                 if chunk.offset != offset {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    self.release_staging(&staging);
                     return Ok(protocol::NodeReplicateResult {
                         attempt_id: req.attempt_id.clone(),
                         ok: false,
@@ -1268,8 +1485,6 @@ impl NodeRuntime {
                     || offset.saturating_add(chunk.bytes.len() as u64)
                         > c.storage_representation.stored_size
                 {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    self.release_staging(&staging);
                     return Ok(protocol::NodeReplicateResult {
                         attempt_id: req.attempt_id.clone(),
                         ok: false,
@@ -1287,8 +1502,6 @@ impl NodeRuntime {
                 }
             }
             if offset != c.storage_representation.stored_size {
-                let _ = std::fs::remove_dir_all(&staging);
-                self.release_staging(&staging);
                 return Ok(protocol::NodeReplicateResult {
                     attempt_id: req.attempt_id.clone(),
                     ok: false,
@@ -1302,8 +1515,6 @@ impl NodeRuntime {
             file.sync_all()?;
             let stored = std::fs::read(&dest)?;
             if integrity::sha256_hex(&stored) != c.storage_representation.stored_hash {
-                let _ = std::fs::remove_dir_all(&staging);
-                self.release_staging(&staging);
                 return Ok(protocol::NodeReplicateResult {
                     attempt_id: req.attempt_id.clone(),
                     ok: false,
@@ -1342,15 +1553,12 @@ impl NodeRuntime {
                     path: Some(commit.to_string_lossy().to_string()),
                 })
             }
-            Err(e) => {
-                self.release_staging(&staging);
-                Ok(protocol::NodeReplicateResult {
-                    attempt_id: req.attempt_id.clone(),
-                    ok: false,
-                    error: Some(e.to_string()),
-                    path: None,
-                })
-            }
+            Err(e) => Ok(protocol::NodeReplicateResult {
+                attempt_id: req.attempt_id.clone(),
+                ok: false,
+                error: Some(e.to_string()),
+                path: None,
+            }),
         }
     }
 
@@ -1431,65 +1639,15 @@ impl NodeRuntime {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn heartbeat_tick(
-    node_id: &str,
-    boot_id: &str,
-    epoch: &AtomicU64,
-    coordinator: &Arc<Mutex<Option<RpcClient>>>,
-    attached: &Arc<Mutex<HashMap<Id, AttachedWorkload>>>,
-    resources: &serde_json::Value,
-    providers: &Arc<ProviderRegistry>,
-    storage: &Arc<LocalStorage>,
-) -> bool {
-    let mut guard = coordinator.lock().unwrap();
-    let client = match guard.as_mut() {
-        Some(c) => c,
-        None => return false,
-    };
-    let workloads: Vec<protocol::HeartbeatWorkload> = attached
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(wid, w)| protocol::HeartbeatWorkload {
-            workload_id: *wid,
-            fence_token: w.fence_token.clone(),
-            execution_epoch: w.execution_epoch,
-        })
-        .collect();
-    let req = protocol::NodeHeartbeatRequest {
-        node_id: node_id.to_string(),
-        boot_id: boot_id.to_string(),
-        coordinator_epoch: epoch.load(Ordering::SeqCst),
-        workloads,
-        resources: resources.clone(),
-        committed_checkpoints: storage.enumerate_committed().unwrap_or_default(),
-        provider_versions: providers.provider_versions(),
-    };
-    match client.call_json::<protocol::NodeHeartbeatRequest, protocol::NodeHeartbeatResponse>(
-        Op::NodeHeartbeat,
-        &req,
-    ) {
-        Ok(resp) => {
-            if !resp.ok {
-                // Coordinator restarted with a new epoch: re-register.
-                *guard = None;
-                return false;
-            }
-            if !resp.stale_workloads.is_empty() {
-                let mut a = attached.lock().unwrap();
-                for wid in &resp.stale_workloads {
-                    a.remove(wid);
-                    log::warn!("workload {wid} fence revoked; detached from node {node_id}");
-                }
-            }
-            true
+/// Wait for `duration`, or until the stop flag is set.
+fn pause(stop: &AtomicBool, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::SeqCst) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
         }
-        Err(e) => {
-            log::warn!("heartbeat failed: {e}");
-            *guard = None;
-            false
-        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 

@@ -31,10 +31,7 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
             } => run_coordinator_start(data_dir, listen, *epoch, policy_file.as_deref(), *stale_ms),
             CoordinatorCmd::Stop => {
                 let mut c = RpcClient::connect(&coord_addr)?;
-                c.call(
-                    Op::CoordinatorShutdown,
-                    &serde_json::to_vec(&protocol::Envelope::ok())?,
-                )?;
+                expect_ok(&mut c, Op::CoordinatorShutdown, &protocol::Envelope::ok())?;
                 println!("shutdown requested");
                 Ok(())
             }
@@ -166,7 +163,8 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                 options,
                 authority: Authority::owner("cli"),
             };
-            let payload = c.call(Op::Capture, &serde_json::to_vec(&req)?)?;
+            let payload =
+                c.call_timeout(Op::Capture, &serde_json::to_vec(&req)?, LONG_OP_TIMEOUT)?;
             emit(&payload, json)?;
             Ok(())
         }
@@ -205,21 +203,27 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                         checkpoint_id: crate::id::Id::from_hex(checkpoint_id)?,
                         authority: Authority::operator("cli"),
                     };
-                    let payload = c.call(Op::CheckpointVerify, &serde_json::to_vec(&req)?)?;
+                    let payload = c.call_timeout(
+                        Op::CheckpointVerify,
+                        &serde_json::to_vec(&req)?,
+                        LONG_OP_TIMEOUT,
+                    )?;
                     emit(&payload, json)?;
                 }
                 CheckpointCmd::Protect { checkpoint_id } => {
-                    let req = protocol::CheckpointIdRequest {
+                    let req = protocol::CheckpointProtectRequest {
                         checkpoint_id: crate::id::Id::from_hex(checkpoint_id)?,
                         authority: Authority::operator("cli"),
+                        pinned: false,
                     };
                     expect_ok(&mut c, Op::CheckpointProtect, &req)?;
                     println!("protected");
                 }
                 CheckpointCmd::Pin { checkpoint_id } => {
-                    let req = protocol::CheckpointIdRequest {
+                    let req = protocol::CheckpointProtectRequest {
                         checkpoint_id: crate::id::Id::from_hex(checkpoint_id)?,
                         authority: Authority::operator("cli"),
+                        pinned: true,
                     };
                     expect_ok(&mut c, Op::CheckpointProtect, &req)?;
                     println!("pinned");
@@ -269,7 +273,8 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                 options,
                 authority: Authority::operator("cli"),
             };
-            let payload = c.call(Op::Restore, &serde_json::to_vec(&req)?)?;
+            let payload =
+                c.call_timeout(Op::Restore, &serde_json::to_vec(&req)?, LONG_OP_TIMEOUT)?;
             emit(&payload, json)?;
             Ok(())
         }
@@ -289,7 +294,8 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                 options,
                 authority: Authority::operator("cli"),
             };
-            let payload = c.call(Op::Rollback, &serde_json::to_vec(&req)?)?;
+            let payload =
+                c.call_timeout(Op::Rollback, &serde_json::to_vec(&req)?, LONG_OP_TIMEOUT)?;
             emit(&payload, json)?;
             Ok(())
         }
@@ -317,7 +323,8 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                 spec,
                 authority: Authority::owner("cli"),
             };
-            let resp: protocol::ForkResponse = c.call_json(Op::Fork, &req)?;
+            let resp: protocol::ForkResponse =
+                c.call_json_timeout(Op::Fork, &req, LONG_OP_TIMEOUT)?;
             print_value(json, &resp.workload);
             Ok(())
         }
@@ -331,7 +338,8 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                 target_node: node.clone(),
                 authority: Authority::operator("cli"),
             };
-            let payload = c.call(Op::Migrate, &serde_json::to_vec(&req)?)?;
+            let payload =
+                c.call_timeout(Op::Migrate, &serde_json::to_vec(&req)?, LONG_OP_TIMEOUT)?;
             emit(&payload, json)?;
             Ok(())
         }
@@ -378,8 +386,12 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
                 dry_run: *dry_run,
                 authority: Authority::operator("cli"),
             };
-            let payload = c.call(Op::Recovery, &serde_json::to_vec(&req)?)?;
-            emit(&payload, json)?;
+            let outcome: crate::recovery::RecoveryOutcome =
+                c.call_json_timeout(Op::Recovery, &req, LONG_OP_TIMEOUT)?;
+            print_value(json, &outcome);
+            if !outcome.ok {
+                anyhow::bail!("recovery is incomplete; the open parts are listed above");
+            }
             Ok(())
         }
         Command::Stats => {
@@ -396,6 +408,10 @@ pub fn run_impl(cli: &Cli) -> anyhow::Result<()> {
         }
     }
 }
+
+/// Limit for operations that move checkpoint data. The coordinator bounds each
+/// of their steps itself, and there can be several of them.
+const LONG_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1_800);
 
 fn run_coordinator_start(
     data_dir: &str,
@@ -477,6 +493,9 @@ fn run_node_start(
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     node.shutdown();
+    if node.lost_coordinator() {
+        anyhow::bail!("node stopped: lost contact with the coordinator");
+    }
     eprintln!("node stopped");
     Ok(())
 }
@@ -507,7 +526,7 @@ fn expect_ok<T: serde::Serialize>(
     op: Op,
     payload: &T,
 ) -> anyhow::Result<()> {
-    let response = client.call(op, &serde_json::to_vec(payload)?)?;
+    let response = client.call_timeout(op, &serde_json::to_vec(payload)?, LONG_OP_TIMEOUT)?;
     if let Ok(envelope) = serde_json::from_slice::<protocol::Envelope>(&response) {
         if !envelope.is_ok() {
             anyhow::bail!(

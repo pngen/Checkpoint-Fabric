@@ -334,6 +334,15 @@ pub struct CheckpointIdRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointProtectRequest {
+    pub checkpoint_id: crate::id::Id,
+    pub authority: crate::policy::Authority,
+    /// Pin the checkpoint instead of only protecting it.
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointListRequest {
     pub workload_id: Option<crate::id::Id>,
 }

@@ -8,6 +8,39 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Versioning: SemVer.
 Initial implementation of a vendor-neutral execution-survival runtime for AI
 infrastructure.
 
+### Fixed
+
+- **Recovery:** runs when the coordinator starts, leaves attempts alone that are still
+  being executed, repeats the node's part until the node confirms it, fences the
+  workloads of nodes that it declares stale, and honors `--dry-run`. An interrupted
+  capture no longer leaves its checkpoint in an intermediate state for ever.
+- **Nodes:** register again after a coordinator restart, a refused heartbeat, or a period
+  of staleness; one failed heartbeat used to end them. The process reports an error when
+  it stops because the coordinator is lost.
+- **Authority:** the answer to an old heartbeat no longer removes the authority that a
+  restore installed in the meantime.
+- **Capture and restore:** node operations may take five minutes instead of 30 seconds,
+  long operations keep their reservation, a failed replication does not fail a committed
+  capture, replicas are fetched from any valid source, and a rejected restore no longer
+  clears state that it did not restore. A workload is captured only on its own node.
+- **Verification:** covers every reachable replica and reports a damaged manifest as
+  corruption instead of failing the request.
+- **Retirement:** excludes concurrent restores, keeps track of each deleted replica, and
+  counts only restorable checkpoints as retained.
+- **Integrity:** decimals in metadata survive a round trip, so such a checkpoint passes
+  its own integrity root.
+- **Storage:** deletion is atomic, the rest of an interrupted deletion no longer blocks a
+  checkpoint, files are synced before promotion on Windows too, and `free_bytes` returns
+  the free space.
+- **Providers:** two filesystem components may share a restore root, duplicate relative
+  paths and colliding component names are refused at capture, and process metadata
+  tolerates values that are not valid Unicode.
+- **Transport:** a panicking handler no longer uses up a connection slot, shutdown does not
+  wait for idle connections, and connections that the peer closed are replaced.
+- **Policy and CLI:** the policy that was activated last stays in force after a restart,
+  `checkpoint pin` pins, unprotecting makes a checkpoint eligible for retirement again,
+  and long commands wait for their result.
+
 ### Added
 
 - **Workload model:** stable 128-bit identity, workload/checkpoint generations,

@@ -6,11 +6,12 @@
 //! generation; stale epochs and attempts are rejected; all commits are
 //! idempotent and journaled for crash recovery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +30,7 @@ use crate::migration;
 use crate::persistence::Store;
 use crate::policy::{Authority, PolicySet};
 use crate::protocol::{self, Envelope, Op};
-use crate::recovery::{self, capture_states, restore_states, RecoveryOutcome};
+use crate::recovery::{self, capture_states, node_followup, restore_states, RecoveryOutcome};
 use crate::restore::{self, RestoreOptions};
 use crate::time::now_ms;
 use crate::transport::{RequestHandler, RpcClient, Server};
@@ -43,6 +44,8 @@ pub const QUICK_OP_TIMEOUT_MS: u64 = 15_000;
 pub const RESERVATION_TTL_MS: u64 = 600_000;
 /// Default node staleness.
 pub const DEFAULT_STALE_MS: u64 = 6_000;
+/// Longest pause before the node-side part of a reconciled attempt is repeated.
+const MAX_FOLLOWUP_DELAY: Duration = Duration::from_secs(60);
 
 /// Configuration for the coordinator.
 #[derive(Debug, Clone)]
@@ -141,8 +144,37 @@ pub struct CoordinatorInner {
     listen: Option<SocketAddr>,
     pub stop: Arc<AtomicBool>,
     node_clients: Arc<Mutex<HashMap<String, RpcClient>>>,
+    /// Attempts that this process is executing now. Recovery leaves them alone.
+    live_attempts: Arc<Mutex<HashSet<String>>>,
+    /// Node-side parts that are being carried out or failed before.
+    followups: Arc<Mutex<HashMap<String, Followup>>>,
+    /// Failed checkpoints that a registering node still has on its disk.
+    leftovers: Arc<Mutex<Vec<(String, Id)>>>,
+    /// When this coordinator took over. Nodes get a full staleness period from
+    /// here, since heartbeats sent while no coordinator ran were lost.
+    opened_ms: u64,
     monitor_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    followup_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     serve_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Progress of the node-side part of one attempt.
+struct Followup {
+    busy: bool,
+    failures: u32,
+    next_try: Instant,
+}
+
+/// Marks an attempt as running until it is dropped, also after a panic.
+struct LiveAttempt {
+    set: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for LiveAttempt {
+    fn drop(&mut self) {
+        self.set.lock().unwrap().remove(&self.id);
+    }
 }
 
 impl std::ops::Deref for Coordinator {
@@ -166,18 +198,16 @@ impl Coordinator {
                 store.policy_insert(p, true)?;
                 p.clone()
             }
-            None => {
-                let versions = store.policy_versions()?;
-                if versions.is_empty() {
+            // The policy that was in force before, not the highest version: an
+            // operator may have gone back to an earlier one.
+            None => match store.policy_active()? {
+                Some(p) => p,
+                None => {
                     let p = PolicySet::default();
                     store.policy_insert(&p, true)?;
                     p
-                } else {
-                    let mut loaded = store.policy_load_all()?;
-                    loaded.sort_by_key(|p| p.version);
-                    loaded.pop().unwrap_or_default()
                 }
-            }
+            },
         };
 
         Ok(Self {
@@ -190,7 +220,12 @@ impl Coordinator {
                 listen: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 node_clients: Arc::new(Mutex::new(HashMap::new())),
+                live_attempts: Arc::new(Mutex::new(HashSet::new())),
+                followups: Arc::new(Mutex::new(HashMap::new())),
+                leftovers: Arc::new(Mutex::new(Vec::new())),
+                opened_ms: now_ms(),
                 monitor_thread: Mutex::new(None),
+                followup_thread: Mutex::new(None),
                 serve_thread: Mutex::new(None),
             }),
         })
@@ -206,6 +241,7 @@ impl Coordinator {
         let listener = std::net::TcpListener::bind(addr)
             .map_err(|e| FabricError::TransportError(format!("bind {addr}: {e}")))?;
         let listen = listener.local_addr().ok();
+        self.recover_at_start();
         let inner: Arc<CoordinatorInner> = Arc::new_cyclic(|weak| {
             let w: Weak<CoordinatorInner> = weak.clone();
             let handler: RequestHandler = Arc::new(move |_conn, op, _req_id, payload| {
@@ -225,7 +261,12 @@ impl Coordinator {
                 listen,
                 stop: self.stop.clone(),
                 node_clients: self.node_clients.clone(),
+                live_attempts: self.live_attempts.clone(),
+                followups: self.followups.clone(),
+                leftovers: self.leftovers.clone(),
+                opened_ms: self.opened_ms,
                 monitor_thread: Mutex::new(None),
+                followup_thread: Mutex::new(None),
                 serve_thread: Mutex::new(None),
             }
         });
@@ -245,27 +286,128 @@ impl Coordinator {
         Ok(coordinator)
     }
 
-    fn start_monitor(inner: &CoordinatorInner) {
-        let store = inner.store.clone();
-        let stale_ms = inner.config.stale_ms;
+    /// End what the previous process left unfinished. Nothing runs yet, so every
+    /// active attempt and reservation is an orphan. A failure is logged and does
+    /// not keep the coordinator from starting: `recovery` can be repeated.
+    fn recover_at_start(&self) {
+        let ctx = OperationContext {
+            actor: "coordinator".into(),
+            roles: Vec::new(),
+            stale_ms: self.config.stale_ms,
+        };
+        let result = recovery::reconcile_attempts(&self.store, &ctx, &|_| false).and_then(|out| {
+            self.store.reservations_release_orphans()?;
+            Ok(out)
+        });
+        match result {
+            Ok(out) if out.actions.is_empty() => {}
+            Ok(out) => self.audit(
+                &ctx,
+                "coordinator.recovery",
+                None,
+                None,
+                if out.ok {
+                    AuditResult::Recovered
+                } else {
+                    AuditResult::Failed
+                },
+                &format!("reconciled {} actions at start", out.actions.len()),
+            ),
+            Err(e) => log::error!("recovery at start failed: {e}"),
+        }
+    }
+
+    fn start_monitor(inner: &Arc<CoordinatorInner>) {
+        let weak = Arc::downgrade(inner);
         let stop = inner.stop.clone();
-        let nodes = inner.node_clients.clone();
-        let epoch = inner.epoch;
         let handle = std::thread::spawn(move || {
             let mut tick: u64 = 0;
             while !stop.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(250));
                 tick += 1;
                 if tick % 8 != 0 {
                     continue;
                 }
-                if let Err(e) = sweep_stale(&store, &nodes, stale_ms, epoch) {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let coordinator = Coordinator { inner };
+                if let Err(e) = coordinator.sweep_stale() {
                     log::warn!("stale sweep failed: {e}");
                 }
-                let _ = store.reservations_expire(now_ms());
+                if tick % 240 == 0 {
+                    coordinator.extend_live_reservations();
+                }
+                let _ = coordinator.store.reservations_expire(now_ms());
             }
         });
         *inner.monitor_thread.lock().unwrap() = Some(handle);
+
+        // Separate from the sweep, because it waits for answers of nodes.
+        let weak = Arc::downgrade(inner);
+        let stop = inner.stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut tick: u64 = 0;
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                tick += 1;
+                if tick % 4 != 0 {
+                    continue;
+                }
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let coordinator = Coordinator { inner };
+                if let Err(e) = coordinator.follow_up(false) {
+                    log::warn!("recovery follow-up failed: {e}");
+                }
+                coordinator.remove_leftovers();
+            }
+        });
+        *inner.followup_thread.lock().unwrap() = Some(handle);
+    }
+
+    /// Heartbeats older than this make a node stale.
+    fn stale_before(&self) -> u64 {
+        let now = now_ms();
+        if now < self.opened_ms.saturating_add(self.config.stale_ms) {
+            return 0;
+        }
+        now.saturating_sub(self.config.stale_ms)
+    }
+
+    fn sweep_stale(&self) -> FabricResult<()> {
+        let reason = format!("declared stale (epoch {})", self.epoch);
+        for node in recovery::sweep_stale_nodes(&self.store, self.stale_before(), &reason)? {
+            self.node_clients.lock().unwrap().remove(&node);
+        }
+        Ok(())
+    }
+
+    /// Mark an attempt as running. Taken before anything about the attempt is
+    /// stored and kept until its result is.
+    fn live_attempt(&self, id: &str) -> LiveAttempt {
+        self.live_attempts.lock().unwrap().insert(id.to_string());
+        LiveAttempt {
+            set: self.live_attempts.clone(),
+            id: id.to_string(),
+        }
+    }
+
+    fn attempt_is_live(&self, id: &str) -> bool {
+        self.live_attempts.lock().unwrap().contains(id)
+    }
+
+    /// An operation may outlive the reservation period. Its reservation must not
+    /// expire while it runs, or a second one could start beside it.
+    fn extend_live_reservations(&self) {
+        let live: Vec<String> = self.live_attempts.lock().unwrap().iter().cloned().collect();
+        for id in live {
+            let expires = now_ms().saturating_add(RESERVATION_TTL_MS);
+            if let Err(e) = self.store.reservation_extend(&id, expires) {
+                log::warn!("could not extend the reservation of {id}: {e}");
+            }
+        }
     }
 
     /// Stop the server and monitor; join bounded.
@@ -275,6 +417,9 @@ impl Coordinator {
             server.shutdown();
         }
         if let Some(handle) = self.monitor_thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.followup_thread.lock().unwrap().take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.serve_thread.lock().unwrap().take() {
@@ -515,13 +660,14 @@ impl Coordinator {
             .store
             .checkpoint_list(Some(workload_id))?
             .iter()
-            .filter(|c| c.lifecycle == LifecycleState::Available)
+            .filter(|c| c.lifecycle.is_restorable())
             .map(|c| c.seal_ms)
             .max();
         capture::validate_capture_request(&workload, options, &self.policy, last_seal, now_ms())?;
         capture::workload_captureable(&workload, workload.active_node.as_deref())?;
 
         let node = self.pick_capture_node(&workload)?;
+        self.settle_workload(workload_id, &node)?;
         let attempt_id = format!("capture-{}-{}", workload_id.to_hex(), Id::random().to_hex());
         let checkpoint_generation = self
             .store
@@ -529,6 +675,7 @@ impl Coordinator {
             .saturating_add(1);
         let checkpoint_id = Id::random();
 
+        let _live = self.live_attempt(&attempt_id);
         self.store.reservation_create(
             &attempt_id,
             "capture",
@@ -537,18 +684,13 @@ impl Coordinator {
             &node,
             RESERVATION_TTL_MS,
         )?;
-        self.store.attempt_begin(
+        self.begin_attempt(
             &attempt_id,
             "capture",
-            Some(&checkpoint_id),
-            Some(workload_id),
+            &checkpoint_id,
+            workload_id,
             &node,
-        )?;
-        self.store.journal_append(
-            "capture",
-            &attempt_id,
-            capture_states::RESERVED,
-            "reservation committed",
+            ("capture", capture_states::RESERVED),
         )?;
 
         let consistency = options
@@ -576,6 +718,42 @@ impl Coordinator {
             );
             e
         })
+    }
+
+    /// Record a reserved attempt. Without its record the reservation would keep
+    /// its scope blocked until it expires, so it is given back on a failure.
+    fn begin_attempt(
+        &self,
+        attempt_id: &str,
+        kind: &str,
+        checkpoint_id: &Id,
+        workload_id: &Id,
+        node: &str,
+        (journal, state): (&str, &str),
+    ) -> FabricResult<()> {
+        let begun = self
+            .store
+            .attempt_begin(
+                attempt_id,
+                kind,
+                Some(checkpoint_id),
+                Some(workload_id),
+                node,
+            )
+            .and_then(|()| {
+                self.store
+                    .journal_append(journal, attempt_id, state, "reservation committed")
+            });
+        if let Err(e) = &begun {
+            let _ = self.store.attempt_finish(
+                attempt_id,
+                "FAILED",
+                None,
+                Some(&format!("attempt could not be recorded: {e}")),
+            );
+            let _ = self.store.reservation_release(attempt_id);
+        }
+        begun
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -736,25 +914,10 @@ impl Coordinator {
         let resume_res: protocol::NodeResumeResult =
             self.call_node(node, Op::NodeResumeRequest, &resume_req, NODE_OP_TIMEOUT_MS)?;
         if !resume_res.ok {
-            let detail = format!(
+            return Err(FabricError::CaptureProviderFailure(format!(
                 "checkpoint committed but source resume failed: {}",
                 resume_res.error.unwrap_or_default()
-            );
-            self.store.attempt_finish(
-                attempt_id,
-                "RESUME_FAILED",
-                Some("checkpoint committed"),
-                Some(&detail),
-            )?;
-            self.audit(
-                ctx,
-                "capture.resume_failed",
-                Some(&workload.workload_id),
-                Some(&checkpoint_id),
-                AuditResult::Failed,
-                &detail,
-            );
-            return Err(FabricError::CaptureProviderFailure(detail));
+            )));
         }
         self.store.journal_append(
             "capture",
@@ -763,7 +926,13 @@ impl Coordinator {
             "source resumed",
         )?;
 
-        let replicas = self.replicate_to_policy(&checkpoint_id, ctx)?;
+        // The checkpoint is committed. Missing replicas do not undo that.
+        let replicas = self
+            .replicate_to_policy(&checkpoint_id, ctx)
+            .unwrap_or_else(|e| {
+                log::warn!("replication of {checkpoint_id} failed: {e}");
+                1
+            });
         self.store
             .attempt_finish(attempt_id, "COMMITTED", Some("capture committed"), None)?;
         self.store.reservation_release(attempt_id)?;
@@ -804,42 +973,14 @@ impl Coordinator {
         let committed =
             self.store
                 .journal_has("capture", attempt_id, capture_states::DB_COMMITTED)?;
-        if let Some(attempt) = self.store.attempt_get(attempt_id)? {
-            let resume = protocol::NodeResumeRequest {
-                attempt_id: attempt_id.to_string(),
-                checkpoint_id: checkpoint_id
-                    .copied()
-                    .unwrap_or_else(|| Id::from_bytes([0; 16])),
-                workload_id: *workload_id,
-                fence_token: None,
-                execution_epoch: None,
-                resume: true,
-                coordinator_epoch: self.epoch,
-            };
-            let _ = self.call_node::<_, protocol::NodeResumeResult>(
-                &attempt.node,
-                Op::NodeResumeRequest,
-                &resume,
-                QUICK_OP_TIMEOUT_MS,
-            );
-            let cleanup = protocol::NodeCleanupRequest {
-                staging_attempts: vec![attempt_id.to_string()],
-                staging_paths: Vec::new(),
-                restore_attempts: Vec::new(),
-                checkpoint_ids: if committed {
-                    Vec::new()
-                } else {
-                    checkpoint_id.copied().into_iter().collect()
-                },
-                coordinator_epoch: self.epoch,
-            };
-            let _ = self.call_node::<_, protocol::NodeCleanupResult>(
-                &attempt.node,
-                Op::NodeCleanupRequest,
-                &cleanup,
-                QUICK_OP_TIMEOUT_MS,
-            );
-        }
+        // Recorded first, so that a source which cannot be reached now is still
+        // resumed and cleaned up later.
+        self.store.journal_append(
+            node_followup::KIND,
+            attempt_id,
+            node_followup::PENDING,
+            detail,
+        )?;
         if let Some(cid) = checkpoint_id {
             if let Some(ck) = self.store.checkpoint_get(cid)? {
                 if !committed
@@ -855,16 +996,30 @@ impl Coordinator {
                 }
             }
         }
+        let resumed = self
+            .store
+            .journal_has("capture", attempt_id, capture_states::RESUME_DONE)?;
         self.store.attempt_finish(
             attempt_id,
-            if committed { "COMMITTED" } else { "FAILED" },
+            match (committed, resumed) {
+                (false, _) => "FAILED",
+                (true, false) => "RESUME_FAILED",
+                (true, true) => "COMMITTED",
+            },
             committed.then_some("capture committed before later failure"),
-            (!committed).then_some(detail),
+            (!(committed && resumed)).then_some(detail),
         )?;
+        // The node's part comes before the release: the next capture must not
+        // find the source still quiesced by this one.
+        self.finish_node_part_now(attempt_id);
         self.store.reservation_release(attempt_id)?;
         self.audit(
             ctx,
-            "capture.aborted",
+            if committed {
+                "capture.post_commit_failure"
+            } else {
+                "capture.aborted"
+            },
             Some(workload_id),
             checkpoint_id,
             AuditResult::Failed,
@@ -878,6 +1033,12 @@ impl Coordinator {
             if self.node_is_active(node)? {
                 return Ok(node.clone());
             }
+            // Its state is there and nowhere else. Any other node would produce
+            // a checkpoint without it.
+            return Err(FabricError::FencingFailure(format!(
+                "node {node} holds workload {} but is not active",
+                workload.workload_id
+            )));
         }
         let active: Vec<String> = self
             .store
@@ -926,50 +1087,13 @@ impl Coordinator {
             if ck.replica_count >= self.policy.min_valid_replicas {
                 break;
             }
-            let source = ck.durable_locations[0].node.clone();
-            let token = Id::random().to_hex();
-            let allow = protocol::NodeAllowFetchRequest {
-                checkpoint_id: *checkpoint_id,
-                fetch_token: token.clone(),
-                ttl_ms: 300_000,
-                coordinator_epoch: self.epoch,
-            };
-            self.call_node::<protocol::NodeAllowFetchRequest, protocol::Envelope>(
-                &source,
-                Op::NodeAllowFetch,
-                &allow,
-                QUICK_OP_TIMEOUT_MS,
-            )?;
-            let from_addr = self.node_addr(&source)?.to_string();
-            let req = protocol::NodeReplicateRequest {
-                attempt_id: format!(
-                    "replicate-{}-{}",
-                    checkpoint_id.to_hex(),
-                    Id::random().to_hex()
-                ),
-                checkpoint_id: *checkpoint_id,
-                expected_manifest_digest: ck.manifest_digest.clone().ok_or_else(|| {
-                    FabricError::IntegrityFailure(
-                        "checkpoint has no coordinator manifest anchor".into(),
-                    )
-                })?,
-                from_addr,
-                fetch_token: token,
-                coordinator_epoch: self.epoch,
-            };
-            let res: protocol::NodeReplicateResult =
-                self.call_node(&target, Op::NodeReplicateRequest, &req, NODE_OP_TIMEOUT_MS)?;
-            if res.ok {
-                self.store.checkpoint_add_location(
-                    checkpoint_id,
-                    &crate::checkpoint::DurableLocation {
-                        node: target.clone(),
-                        path: res.path.unwrap_or_default(),
-                        verified: true,
-                    },
-                )?;
-            } else {
-                log::warn!("replication to {target} failed: {:?}", res.error);
+            let attempt_id = format!(
+                "replicate-{}-{}",
+                checkpoint_id.to_hex(),
+                Id::random().to_hex()
+            );
+            if let Err(e) = self.copy_replica(&target, &ck, &attempt_id) {
+                log::warn!("replication to {target} failed: {e}");
             }
             ck = self.store.checkpoint_get(checkpoint_id)?.unwrap();
         }
@@ -1040,12 +1164,14 @@ impl Coordinator {
             return Err(FabricError::CompatibilityFailure(compat.reasons.join("; ")));
         }
         crate::policy::enforce_degraded(&self.policy, compat.verdict)?;
+        self.settle_workload(&ckpt.workload_id, target_node)?;
 
         let attempt_id = format!(
             "restore-{}-{}",
             checkpoint_id.to_hex(),
             Id::random().to_hex()
         );
+        let _live = self.live_attempt(&attempt_id);
         self.store.reservation_create(
             &attempt_id,
             "restore",
@@ -1054,22 +1180,17 @@ impl Coordinator {
             target_node,
             RESERVATION_TTL_MS,
         )?;
-        self.store.attempt_begin(
+        self.begin_attempt(
             &attempt_id,
             if options.rollback {
                 "rollback"
             } else {
                 "restore"
             },
-            Some(checkpoint_id),
-            Some(&ckpt.workload_id),
+            checkpoint_id,
+            &ckpt.workload_id,
             target_node,
-        )?;
-        self.store.journal_append(
-            "restore",
-            &attempt_id,
-            restore_states::RESERVED,
-            "restore reserved",
+            ("restore", restore_states::RESERVED),
         )?;
 
         self.execute_restore(
@@ -1119,7 +1240,7 @@ impl Coordinator {
             res.has_replica
         };
         if !node_has {
-            self.ensure_replica(target_node, ckpt, attempt_id)?;
+            self.copy_replica(target_node, ckpt, attempt_id)?;
         }
 
         self.set_lifecycle(ckpt, LifecycleState::Restoring)?;
@@ -1192,15 +1313,24 @@ impl Coordinator {
                 if !r.ok {
                     resume_error = r.error;
                 }
+                self.store.journal_append(
+                    "restore",
+                    attempt_id,
+                    restore_states::RESUMED,
+                    if resumed { "resumed" } else { "not_resumed" },
+                )?;
             }
-            Err(e) => resume_error = Some(e.to_string()),
+            Err(e) => {
+                // The target may not know yet that it holds the workload.
+                resume_error = Some(e.to_string());
+                self.store.journal_append(
+                    node_followup::KIND,
+                    attempt_id,
+                    node_followup::PENDING,
+                    "target has not confirmed its authority",
+                )?;
+            }
         }
-        self.store.journal_append(
-            "restore",
-            attempt_id,
-            restore_states::RESUMED,
-            if resumed { "resumed" } else { "not_resumed" },
-        )?;
 
         let restored_class =
             restore::restored_resumability(ckpt.resumability, compat_verdict, resumed);
@@ -1269,6 +1399,12 @@ impl Coordinator {
         let committed =
             self.store
                 .journal_has("restore", attempt_id, restore_states::GENERATION_COMMITTED)?;
+        self.store.journal_append(
+            node_followup::KIND,
+            attempt_id,
+            node_followup::PENDING,
+            detail,
+        )?;
         if committed {
             self.store.attempt_finish(
                 attempt_id,
@@ -1276,6 +1412,7 @@ impl Coordinator {
                 Some("restore committed before post-commit failure"),
                 Some(detail),
             )?;
+            self.finish_node_part_now(attempt_id);
             self.store.reservation_release(attempt_id)?;
             self.audit(
                 ctx,
@@ -1288,25 +1425,6 @@ impl Coordinator {
             return Ok(());
         }
 
-        if let Some(attempt) = self.store.attempt_get(attempt_id)? {
-            let cleanup = protocol::NodeCleanupRequest {
-                staging_attempts: vec![attempt_id.to_string()],
-                staging_paths: Vec::new(),
-                restore_attempts: vec![protocol::RestoreCleanupTarget {
-                    attempt_id: attempt_id.to_string(),
-                    checkpoint_id: ckpt.checkpoint_id,
-                    workload_id: ckpt.workload_id,
-                }],
-                checkpoint_ids: Vec::new(),
-                coordinator_epoch: self.epoch,
-            };
-            let _ = self.call_node::<_, protocol::NodeCleanupResult>(
-                &attempt.node,
-                Op::NodeCleanupRequest,
-                &cleanup,
-                QUICK_OP_TIMEOUT_MS,
-            );
-        }
         if let Some(c) = self.store.checkpoint_get(&ckpt.checkpoint_id)? {
             if c.lifecycle == LifecycleState::RestorePending
                 || c.lifecycle == LifecycleState::Restoring
@@ -1321,6 +1439,7 @@ impl Coordinator {
         }
         self.store
             .attempt_finish(attempt_id, "FAILED", None, Some(detail))?;
+        self.finish_node_part_now(attempt_id);
         self.store.reservation_release(attempt_id)?;
         self.audit(
             ctx,
@@ -1421,7 +1540,12 @@ impl Coordinator {
             .store
             .workload_get(&ckpt.workload_id)?
             .ok_or_else(|| FabricError::WorkloadNotFound(ckpt.workload_id.to_string()))?;
-        let source_node = ckpt.source_node.clone();
+        // The workload leaves the node that runs it now. That is not the node of
+        // the capture any more once it was migrated or restored elsewhere.
+        let source_node = workload
+            .active_node
+            .clone()
+            .unwrap_or_else(|| ckpt.source_node.clone());
         migration::validate_migration_request(
             &workload.workload_id,
             checkpoint_id,
@@ -1473,14 +1597,6 @@ impl Coordinator {
                 "failed checkpoint cannot be verified as valid".into(),
             ));
         }
-        let node = ckpt
-            .durable_locations
-            .iter()
-            .find(|l| self.node_is_active(&l.node).unwrap_or(false))
-            .map(|l| l.node.clone())
-            .ok_or_else(|| {
-                FabricError::Internal("no active node holds a replica for verification".into())
-            })?;
         let expected_manifest_digest = ckpt.manifest_digest.clone().ok_or_else(|| {
             FabricError::IntegrityFailure("checkpoint has no coordinator manifest anchor".into())
         })?;
@@ -1489,35 +1605,90 @@ impl Coordinator {
             expected_manifest_digest: expected_manifest_digest.clone(),
             coordinator_epoch: self.epoch,
         };
-        let mut res: protocol::NodeVerifyResult =
-            self.call_node(&node, Op::NodeVerifyRequest, &req, NODE_OP_TIMEOUT_MS)?;
-        if res.ok && res.manifest_digest.as_deref() != Some(expected_manifest_digest.as_str()) {
-            res.ok = false;
-            res.error = Some("node verification did not match coordinator manifest anchor".into());
-        }
-        self.store.checkpoint_set_integrity(
-            checkpoint_id,
+        // Every reachable replica is checked: one damaged copy says nothing
+        // about the others, and one good copy keeps the checkpoint restorable.
+        let mut valid: Option<protocol::NodeVerifyResult> = None;
+        let mut damaged: Option<protocol::NodeVerifyResult> = None;
+        let mut problems = Vec::new();
+        let mut unreachable = Vec::new();
+        for location in &ckpt.durable_locations {
+            let node = &location.node;
+            if !self.node_is_active(node)? {
+                continue;
+            }
+            let res: FabricResult<protocol::NodeVerifyResult> =
+                self.call_node(node, Op::NodeVerifyRequest, &req, NODE_OP_TIMEOUT_MS);
+            let mut res = match res {
+                Ok(res) => res,
+                Err(e) => {
+                    unreachable.push(format!("{node}: {e}"));
+                    continue;
+                }
+            };
+            if res.ok && res.manifest_digest.as_deref() != Some(expected_manifest_digest.as_str()) {
+                res.ok = false;
+                res.error =
+                    Some("node verification did not match coordinator manifest anchor".into());
+            }
+            if res.ok != location.verified {
+                self.store
+                    .checkpoint_set_location_verified(checkpoint_id, node, res.ok)?;
+            }
             if res.ok {
-                IntegrityState::Valid
+                valid.get_or_insert(res);
             } else {
-                IntegrityState::Corrupt
-            },
-        )?;
+                problems.push(format!(
+                    "{node}: {}",
+                    res.error.as_deref().unwrap_or("verification failed")
+                ));
+                damaged.get_or_insert(res);
+            }
+        }
+        if valid.is_none() && damaged.is_none() {
+            return Err(FabricError::Internal(if unreachable.is_empty() {
+                "no active node holds a replica for verification".into()
+            } else {
+                format!("no replica could be verified: {}", unreachable.join("; "))
+            }));
+        }
+        // A replica that could not be asked may still be good.
+        let integrity = if valid.is_some() {
+            Some(IntegrityState::Valid)
+        } else if unreachable.is_empty() {
+            Some(IntegrityState::Corrupt)
+        } else {
+            None
+        };
+        if let Some(state) = integrity {
+            self.store.checkpoint_set_integrity(checkpoint_id, state)?;
+        }
+        let summary = if problems.is_empty() {
+            "ok".to_string()
+        } else {
+            problems.join("; ")
+        };
         self.audit(
             ctx,
             "checkpoint.verify",
             Some(&ckpt.workload_id),
             Some(checkpoint_id),
-            if res.ok {
+            if problems.is_empty() {
                 AuditResult::Ok
             } else {
                 AuditResult::Failed
             },
             &format!(
-                "verification on node {node}: {}",
-                res.error.as_deref().unwrap_or("ok")
+                "verification of {} replicas: {summary}",
+                ckpt.durable_locations.len()
             ),
         );
+        let mut res = match (damaged, valid) {
+            (Some(res), _) | (None, Some(res)) => res,
+            (None, None) => unreachable!("one of them was checked above"),
+        };
+        if !problems.is_empty() {
+            res.error = Some(summary);
+        }
         Ok(res)
     }
 
@@ -1581,19 +1752,39 @@ impl Coordinator {
     ) -> FabricResult<()> {
         self.policy
             .authorize(&ctx.roles, &self.policy.authority.retire)?;
+        // Restores of this checkpoint and its retirement exclude each other for
+        // the whole operation, not only at this moment.
+        let retire_id = format!(
+            "retire-{}-{}",
+            checkpoint_id.to_hex(),
+            Id::random().to_hex()
+        );
+        let _live = self.live_attempt(&retire_id);
+        self.store
+            .reservation_create(
+                &retire_id,
+                "restore",
+                None,
+                Some(checkpoint_id),
+                "",
+                RESERVATION_TTL_MS,
+            )
+            .map_err(|e| match e {
+                FabricError::ReservationConflict(_) => FabricError::PolicyViolation(
+                    "checkpoint has an active restore reservation; retire refused".into(),
+                ),
+                other => other,
+            })?;
+        let result = self.retire_reserved(checkpoint_id, ctx);
+        self.store.reservation_release(&retire_id)?;
+        result
+    }
+
+    fn retire_reserved(&self, checkpoint_id: &Id, ctx: &OperationContext) -> FabricResult<()> {
         let ckpt = self
             .store
             .checkpoint_get(checkpoint_id)?
             .ok_or_else(|| FabricError::CheckpointNotFound(checkpoint_id.to_string()))?;
-        if self
-            .store
-            .reservation_active_for("restore", None, Some(checkpoint_id))?
-            .is_some()
-        {
-            return Err(FabricError::PolicyViolation(
-                "checkpoint has an active restore reservation; retire refused".into(),
-            ));
-        }
         if ckpt.protection != ProtectionState::None {
             return Err(FabricError::PolicyViolation(format!(
                 "checkpoint is {:?}; unprotect before retiring",
@@ -1604,22 +1795,33 @@ impl Coordinator {
         // deleted. `checkpoint_retire` checks it again, but only after every
         // node has already removed its copy.
         ckpt.lifecycle.transition(LifecycleState::Retired)?;
+        let mut failures = Vec::new();
         for loc in &ckpt.durable_locations {
-            let req = protocol::NodeCleanupRequest {
-                staging_attempts: Vec::new(),
-                staging_paths: Vec::new(),
-                restore_attempts: Vec::new(),
-                checkpoint_ids: vec![*checkpoint_id],
-                coordinator_epoch: self.epoch,
-            };
-            let result: protocol::NodeCleanupResult =
-                self.call_node(&loc.node, Op::NodeCleanupRequest, &req, QUICK_OP_TIMEOUT_MS)?;
-            if let Some(error) = result.error {
-                return Err(FabricError::CleanupFailure(format!(
-                    "retire cleanup on {} failed: {error}",
-                    loc.node
-                )));
+            let deleted = self
+                .cleanup_node(
+                    &loc.node,
+                    protocol::NodeCleanupRequest {
+                        staging_attempts: Vec::new(),
+                        staging_paths: Vec::new(),
+                        restore_attempts: Vec::new(),
+                        checkpoint_ids: vec![*checkpoint_id],
+                        coordinator_epoch: self.epoch,
+                    },
+                )
+                .and_then(|()| {
+                    // A replica that is gone must not be offered to a restore.
+                    self.store
+                        .checkpoint_remove_location(checkpoint_id, &loc.node)
+                });
+            if let Err(e) = deleted {
+                failures.push(format!("{}: {e}", loc.node));
             }
+        }
+        if !failures.is_empty() {
+            return Err(FabricError::CleanupFailure(format!(
+                "retire cleanup failed on {}",
+                failures.join("; ")
+            )));
         }
         // Metadata remains discoverable until every physical replica confirms
         // deletion, so an interrupted retirement can be retried safely.
@@ -1640,14 +1842,16 @@ impl Coordinator {
         for w in self.store.workload_list()? {
             let mut cks = self.store.checkpoint_list(Some(&w.workload_id))?;
             cks.sort_by_key(|c| c.checkpoint_generation);
-            let total = cks.len() as u32;
             for (i, c) in cks.iter().enumerate() {
                 let is_retired = c.lifecycle == LifecycleState::Retired;
                 let protected_gen = !is_retired
                     && c.checkpoint_generation
                         > w.checkpoint_generation
                             .saturating_sub(self.policy.protected_generations as u64);
-                let min_kept = (total - i as u32) <= self.policy.min_generations_retained;
+                // Only checkpoints that can be restored count as retained.
+                let kept = cks[i..].iter().filter(|c| c.is_restorable()).count();
+                let min_kept =
+                    c.is_restorable() && kept <= self.policy.min_generations_retained as usize;
                 let eligibility = if protected_gen {
                     RetirementEligibility::Protected
                 } else if c.protection == ProtectionState::Pinned {
@@ -1717,122 +1921,17 @@ impl Coordinator {
     }
 
     pub fn run_recovery(&self, ctx: &OperationContext) -> FabricResult<RecoveryOutcome> {
-        let out = recovery::reconcile(&self.store, ctx)?;
-        for action in &out.actions {
-            let Some(attempt) = self.store.attempt_get(&action.key)? else {
-                continue;
-            };
-            if !self.node_is_active(&attempt.node)? {
-                continue;
-            }
-            match action.kind.as_str() {
-                "capture" => {
-                    if let (Some(checkpoint_id), Some(workload_id)) =
-                        (attempt.checkpoint_id, attempt.workload_id)
-                    {
-                        let resume = protocol::NodeResumeRequest {
-                            attempt_id: action.key.clone(),
-                            checkpoint_id,
-                            workload_id,
-                            fence_token: None,
-                            execution_epoch: None,
-                            resume: true,
-                            coordinator_epoch: self.epoch,
-                        };
-                        let result: protocol::NodeResumeResult = self.call_node(
-                            &attempt.node,
-                            Op::NodeResumeRequest,
-                            &resume,
-                            QUICK_OP_TIMEOUT_MS,
-                        )?;
-                        if !result.ok {
-                            return Err(FabricError::CleanupFailure(format!(
-                                "capture recovery resume on {} failed: {}",
-                                attempt.node,
-                                result.error.unwrap_or_default()
-                            )));
-                        }
-                    }
-                    let cleanup = protocol::NodeCleanupRequest {
-                        staging_attempts: vec![action.key.clone()],
-                        staging_paths: Vec::new(),
-                        restore_attempts: Vec::new(),
-                        checkpoint_ids: if action.state == "failed_cleanup" {
-                            attempt.checkpoint_id.into_iter().collect()
-                        } else {
-                            Vec::new()
-                        },
-                        coordinator_epoch: self.epoch,
-                    };
-                    let result: protocol::NodeCleanupResult = self.call_node(
-                        &attempt.node,
-                        Op::NodeCleanupRequest,
-                        &cleanup,
-                        QUICK_OP_TIMEOUT_MS,
-                    )?;
-                    if let Some(error) = result.error {
-                        return Err(FabricError::CleanupFailure(error));
-                    }
-                }
-                "restore" if action.state == "failed_cleanup" => {
-                    if let (Some(checkpoint_id), Some(workload_id)) =
-                        (attempt.checkpoint_id, attempt.workload_id)
-                    {
-                        let cleanup = protocol::NodeCleanupRequest {
-                            staging_attempts: vec![action.key.clone()],
-                            staging_paths: Vec::new(),
-                            restore_attempts: vec![protocol::RestoreCleanupTarget {
-                                attempt_id: action.key.clone(),
-                                checkpoint_id,
-                                workload_id,
-                            }],
-                            checkpoint_ids: Vec::new(),
-                            coordinator_epoch: self.epoch,
-                        };
-                        let result: protocol::NodeCleanupResult = self.call_node(
-                            &attempt.node,
-                            Op::NodeCleanupRequest,
-                            &cleanup,
-                            QUICK_OP_TIMEOUT_MS,
-                        )?;
-                        if let Some(error) = result.error {
-                            return Err(FabricError::CleanupFailure(error));
-                        }
-                    }
-                }
-                "restore" if action.state == "resume_unverified" => {
-                    if let (Some(checkpoint_id), Some(workload_id)) =
-                        (attempt.checkpoint_id, attempt.workload_id)
-                    {
-                        let workload = self.store.workload_get(&workload_id)?.ok_or_else(|| {
-                            FabricError::WorkloadNotFound(workload_id.to_string())
-                        })?;
-                        let resume = protocol::NodeResumeRequest {
-                            attempt_id: action.key.clone(),
-                            checkpoint_id,
-                            workload_id,
-                            fence_token: workload.fence_token.clone(),
-                            execution_epoch: Some(workload.execution_epoch),
-                            resume: false,
-                            coordinator_epoch: self.epoch,
-                        };
-                        let result: protocol::NodeResumeResult = self.call_node(
-                            &attempt.node,
-                            Op::NodeResumeRequest,
-                            &resume,
-                            QUICK_OP_TIMEOUT_MS,
-                        )?;
-                        if !result.ok {
-                            return Err(FabricError::CleanupFailure(format!(
-                                "restore recovery finalization on {} failed: {}",
-                                attempt.node,
-                                result.error.unwrap_or_default()
-                            )));
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let mut out = recovery::reconcile_with(&self.store, ctx, self.stale_before(), &|id| {
+            self.attempt_is_live(id)
+        })?;
+        for (attempt_id, error) in self.follow_up(true)? {
+            out.ok = false;
+            out.actions.push(recovery::RecoveryAction {
+                kind: node_followup::KIND.into(),
+                key: attempt_id,
+                state: node_followup::PENDING.into(),
+                detail: format!("node has not confirmed its part: {error}"),
+            });
         }
         self.audit(
             ctx,
@@ -1851,6 +1950,290 @@ impl Coordinator {
             ),
         );
         Ok(out)
+    }
+
+    /// What [`Coordinator::run_recovery`] would do now, without doing it.
+    pub fn plan_recovery(&self) -> FabricResult<RecoveryOutcome> {
+        recovery::plan(&self.store, self.stale_before(), &|id| {
+            self.attempt_is_live(id)
+        })
+    }
+
+    /// Reconcile attempts that nothing executes any more and carry out the
+    /// node-side part of every reconciled attempt. A node that is not active is
+    /// skipped, its part stays recorded. Returns the parts that failed; unless
+    /// `all` is set, those are repeated with a growing delay.
+    fn follow_up(&self, all: bool) -> FabricResult<Vec<(String, String)>> {
+        if !all {
+            let ctx = OperationContext {
+                actor: "coordinator".into(),
+                roles: Vec::new(),
+                stale_ms: self.config.stale_ms,
+            };
+            recovery::reconcile_attempts(&self.store, &ctx, &|id| self.attempt_is_live(id))?;
+        }
+        let open = self.store.journal_open(
+            node_followup::KIND,
+            node_followup::PENDING,
+            node_followup::DONE,
+        )?;
+        let mut failed = Vec::new();
+        for id in open {
+            if self.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let due = match self.followups.lock().unwrap().get(&id) {
+                Some(f) => !f.busy && Instant::now() >= f.next_try,
+                None => true,
+            };
+            if self.attempt_is_live(&id) || !(all || due) {
+                continue;
+            }
+            let Some(attempt) = self.store.attempt_get(&id)? else {
+                continue;
+            };
+            if attempt.state == "ACTIVE" || !self.node_is_active(&attempt.node)? {
+                continue;
+            }
+            if let Err(e) = self.run_followup(&attempt) {
+                failed.push((id, e.to_string()));
+            }
+        }
+        Ok(failed)
+    }
+
+    /// Carry out the node-side part of one attempt. Another thread may be at it
+    /// already, then its result is awaited.
+    fn run_followup(&self, attempt: &AttemptRecord) -> FabricResult<()> {
+        let deadline = Instant::now() + Duration::from_millis(2 * QUICK_OP_TIMEOUT_MS);
+        loop {
+            {
+                let mut followups = self.followups.lock().unwrap();
+                let entry = followups.entry(attempt.id.clone()).or_insert(Followup {
+                    busy: false,
+                    failures: 0,
+                    next_try: Instant::now(),
+                });
+                if !entry.busy {
+                    entry.busy = true;
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(FabricError::Timeout(format!(
+                    "node part of {} is still being carried out",
+                    attempt.id
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let result =
+            match self
+                .store
+                .journal_has(node_followup::KIND, &attempt.id, node_followup::DONE)
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => self.finish_node_part(attempt),
+                Err(e) => Err(e),
+            };
+        let mut followups = self.followups.lock().unwrap();
+        match &result {
+            Ok(()) => {
+                followups.remove(&attempt.id);
+            }
+            Err(e) => {
+                if let Some(entry) = followups.get_mut(&attempt.id) {
+                    entry.busy = false;
+                    entry.failures = entry.failures.saturating_add(1);
+                    let delay =
+                        Duration::from_secs(1 << entry.failures.min(6)).min(MAX_FOLLOWUP_DELAY);
+                    entry.next_try = Instant::now() + delay;
+                    log::warn!(
+                        "node part of {} failed, next try in {delay:?}: {e}",
+                        attempt.id
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    /// Complete what earlier attempts left open for a workload on `node`. A new
+    /// attempt must not start before: the source could still be quiesced, and a
+    /// late rollback would undo the state that the new attempt restores.
+    fn settle_workload(&self, workload_id: &Id, node: &str) -> FabricResult<()> {
+        for id in self.store.journal_open(
+            node_followup::KIND,
+            node_followup::PENDING,
+            node_followup::DONE,
+        )? {
+            let Some(attempt) = self.store.attempt_get(&id)? else {
+                continue;
+            };
+            if attempt.workload_id != Some(*workload_id)
+                || attempt.node != node
+                || attempt.state == "ACTIVE"
+                || self.attempt_is_live(&id)
+            {
+                continue;
+            }
+            self.run_followup(&attempt).map_err(|e| {
+                FabricError::CleanupFailure(format!(
+                    "attempt {id} is not cleaned up on {node} yet: {e}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// First try of the node-side part of an attempt that just ended. When it
+    /// fails, `follow_up` repeats it.
+    fn finish_node_part_now(&self, attempt_id: &str) {
+        let done = match self.store.attempt_get(attempt_id) {
+            Ok(Some(attempt)) => self.run_followup(&attempt),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            log::warn!("node part of {attempt_id} is pending: {e}");
+        }
+    }
+
+    /// Bring the node of a finished attempt in line with the recorded result.
+    /// Every step can be repeated.
+    fn finish_node_part(&self, attempt: &AttemptRecord) -> FabricResult<()> {
+        let id = attempt.id.as_str();
+        if let (Some(checkpoint_id), Some(workload_id)) =
+            (attempt.checkpoint_id, attempt.workload_id)
+        {
+            let mut cleanup = protocol::NodeCleanupRequest {
+                staging_attempts: vec![id.to_string()],
+                staging_paths: Vec::new(),
+                restore_attempts: Vec::new(),
+                checkpoint_ids: Vec::new(),
+                coordinator_epoch: self.epoch,
+            };
+            let mut resume = protocol::NodeResumeRequest {
+                attempt_id: id.to_string(),
+                checkpoint_id,
+                workload_id,
+                fence_token: None,
+                execution_epoch: None,
+                resume: true,
+                coordinator_epoch: self.epoch,
+            };
+            if attempt.kind == "capture" {
+                if !self
+                    .store
+                    .journal_has("capture", id, capture_states::RESUME_DONE)?
+                {
+                    self.resume_node(&attempt.node, &resume)?;
+                    self.store.journal_append(
+                        "capture",
+                        id,
+                        capture_states::RESUME_DONE,
+                        "source resumed",
+                    )?;
+                    if attempt.state == "RESUME_FAILED" {
+                        self.store.attempt_finish(
+                            id,
+                            "COMMITTED",
+                            Some("capture committed; source resumed later"),
+                            None,
+                        )?;
+                    }
+                }
+                let failed = self
+                    .store
+                    .checkpoint_get(&checkpoint_id)?
+                    .map_or(true, |c| c.lifecycle == LifecycleState::Failed);
+                if failed {
+                    cleanup.checkpoint_ids.push(checkpoint_id);
+                }
+                self.cleanup_node(&attempt.node, cleanup)?;
+            } else if !self.store.journal_has(
+                "restore",
+                id,
+                restore_states::GENERATION_COMMITTED,
+            )? {
+                cleanup
+                    .restore_attempts
+                    .push(protocol::RestoreCleanupTarget {
+                        attempt_id: id.to_string(),
+                        checkpoint_id,
+                        workload_id,
+                    });
+                self.cleanup_node(&attempt.node, cleanup)?;
+            } else if !self
+                .store
+                .journal_has("restore", id, restore_states::RESUMED)?
+            {
+                let workload = self
+                    .store
+                    .workload_get(&workload_id)?
+                    .ok_or_else(|| FabricError::WorkloadNotFound(workload_id.to_string()))?;
+                // The workload may have moved on since. Then its authority must
+                // not be handed to this node.
+                if workload.active_node.as_deref() == Some(attempt.node.as_str()) {
+                    resume.fence_token = workload.fence_token.clone();
+                    resume.execution_epoch = Some(workload.execution_epoch);
+                    resume.resume = false;
+                    self.resume_node(&attempt.node, &resume)?;
+                }
+                self.store
+                    .journal_append("restore", id, restore_states::RESUMED, "not_resumed")?;
+            }
+        }
+        self.store.journal_append(
+            node_followup::KIND,
+            id,
+            node_followup::DONE,
+            "node confirmed its part",
+        )
+    }
+
+    fn resume_node(&self, node: &str, req: &protocol::NodeResumeRequest) -> FabricResult<()> {
+        let res: protocol::NodeResumeResult =
+            self.call_node(node, Op::NodeResumeRequest, req, QUICK_OP_TIMEOUT_MS)?;
+        if res.ok {
+            return Ok(());
+        }
+        Err(FabricError::CleanupFailure(format!(
+            "resume on {node} failed: {}",
+            res.error.unwrap_or_default()
+        )))
+    }
+
+    fn cleanup_node(&self, node: &str, req: protocol::NodeCleanupRequest) -> FabricResult<()> {
+        let res: protocol::NodeCleanupResult =
+            self.call_node(node, Op::NodeCleanupRequest, &req, QUICK_OP_TIMEOUT_MS)?;
+        match res.error {
+            None => Ok(()),
+            Some(e) => Err(FabricError::CleanupFailure(e)),
+        }
+    }
+
+    /// Delete what nodes still store of failed checkpoints. A node reports it
+    /// again at its next registration when this fails.
+    fn remove_leftovers(&self) {
+        let leftovers = std::mem::take(&mut *self.leftovers.lock().unwrap());
+        for (node, checkpoint_id) in leftovers {
+            let removed = self.cleanup_node(
+                &node,
+                protocol::NodeCleanupRequest {
+                    staging_attempts: Vec::new(),
+                    staging_paths: Vec::new(),
+                    restore_attempts: Vec::new(),
+                    checkpoint_ids: vec![checkpoint_id],
+                    coordinator_epoch: self.epoch,
+                },
+            );
+            let removed =
+                removed.and_then(|()| self.store.checkpoint_remove_location(&checkpoint_id, &node));
+            if let Err(e) = removed {
+                log::warn!("failed checkpoint {checkpoint_id} stays on {node}: {e}");
+            }
+        }
     }
 
     pub fn stats(&self) -> FabricResult<Stats> {
@@ -1877,21 +2260,61 @@ impl Coordinator {
 
     // ================= node RPC plumbing =================
 
-    fn ensure_replica(
+    /// Stream a replica from any active node that holds one to `target`, and
+    /// record it. Verified replicas are tried first.
+    fn copy_replica(
         &self,
-        target_node: &str,
+        target: &str,
         ckpt: &CheckpointObject,
         attempt_id: &str,
     ) -> FabricResult<()> {
-        let source = ckpt
+        let digest = ckpt.manifest_digest.clone().ok_or_else(|| {
+            FabricError::IntegrityFailure("checkpoint has no coordinator manifest anchor".into())
+        })?;
+        let mut sources: Vec<_> = ckpt
             .durable_locations
             .iter()
-            .find(|l| self.node_is_active(&l.node).unwrap_or(false))
-            .ok_or_else(|| {
-                FabricError::Internal("no active node holds a replica for restore".into())
-            })?
-            .node
-            .clone();
+            .filter(|l| l.node != target)
+            .collect();
+        sources.sort_by_key(|l| !l.verified);
+        let mut failures = Vec::new();
+        for source in sources {
+            if !self.node_is_active(&source.node)? {
+                continue;
+            }
+            match self.copy_replica_from(&source.node, target, ckpt, &digest, attempt_id) {
+                Ok(path) => {
+                    return self.store.checkpoint_add_location(
+                        &ckpt.checkpoint_id,
+                        &crate::checkpoint::DurableLocation {
+                            node: target.to_string(),
+                            path,
+                            verified: true,
+                        },
+                    )
+                }
+                Err(e) => failures.push(format!("from {}: {e}", source.node)),
+            }
+        }
+        if failures.is_empty() {
+            return Err(FabricError::Internal(
+                "no active node holds a replica for restore".into(),
+            ));
+        }
+        Err(FabricError::RestoreFailure(format!(
+            "replica staging on target failed: {}",
+            failures.join("; ")
+        )))
+    }
+
+    fn copy_replica_from(
+        &self,
+        source: &str,
+        target: &str,
+        ckpt: &CheckpointObject,
+        digest: &str,
+        attempt_id: &str,
+    ) -> FabricResult<String> {
         let token = Id::random().to_hex();
         let allow = protocol::NodeAllowFetchRequest {
             checkpoint_id: ckpt.checkpoint_id,
@@ -1899,46 +2322,41 @@ impl Coordinator {
             ttl_ms: 300_000,
             coordinator_epoch: self.epoch,
         };
-        self.call_node::<protocol::NodeAllowFetchRequest, protocol::Envelope>(
-            &source,
-            Op::NodeAllowFetch,
-            &allow,
-            QUICK_OP_TIMEOUT_MS,
-        )?;
-        let from_addr = self.node_addr(&source)?.to_string();
+        let allowed: Envelope =
+            self.call_node(source, Op::NodeAllowFetch, &allow, QUICK_OP_TIMEOUT_MS)?;
+        if !allowed.is_ok() {
+            return Err(FabricError::RestoreFailure(
+                allowed.error.unwrap_or_else(|| "fetch refused".into()),
+            ));
+        }
         let req = protocol::NodeReplicateRequest {
             attempt_id: attempt_id.to_string(),
             checkpoint_id: ckpt.checkpoint_id,
-            expected_manifest_digest: ckpt.manifest_digest.clone().ok_or_else(|| {
-                FabricError::IntegrityFailure(
-                    "checkpoint has no coordinator manifest anchor".into(),
-                )
-            })?,
-            from_addr,
+            expected_manifest_digest: digest.to_string(),
+            from_addr: self.node_addr(source)?.to_string(),
             fetch_token: token,
             coordinator_epoch: self.epoch,
         };
-        let res: protocol::NodeReplicateResult = self.call_node(
-            target_node,
-            Op::NodeReplicateRequest,
-            &req,
-            NODE_OP_TIMEOUT_MS,
-        )?;
+        let res: protocol::NodeReplicateResult =
+            self.call_node(target, Op::NodeReplicateRequest, &req, NODE_OP_TIMEOUT_MS)?;
         if !res.ok {
-            return Err(FabricError::RestoreFailure(format!(
-                "replica staging on target failed: {}",
-                res.error.unwrap_or_default()
-            )));
+            return Err(FabricError::RestoreFailure(res.error.unwrap_or_default()));
         }
-        self.store.checkpoint_add_location(
-            &ckpt.checkpoint_id,
-            &crate::checkpoint::DurableLocation {
-                node: target_node.to_string(),
-                path: res.path.unwrap_or_default(),
-                verified: true,
-            },
-        )?;
-        Ok(())
+        Ok(res.path.unwrap_or_default())
+    }
+
+    /// Record the replicas that a node reports. One checkpoint that cannot be
+    /// updated must not cost the node its registration or heartbeat.
+    fn rebind_locations(&self, checkpoints: &[Id], node: &str, data_dir: &str) {
+        for checkpoint_id in checkpoints {
+            if let Err(e) = self.store.checkpoint_rebind_location(
+                checkpoint_id,
+                node,
+                std::path::Path::new(data_dir),
+            ) {
+                log::warn!("location of {checkpoint_id} on {node} was not recorded: {e}");
+            }
+        }
     }
 
     fn node_addr(&self, node: &str) -> FabricResult<SocketAddr> {
@@ -1961,24 +2379,21 @@ impl Coordinator {
     ) -> FabricResult<R> {
         let addr = self.node_addr(node)?;
         let bytes = serde_json::to_vec(payload)?;
-        let _ = timeout_ms;
         // Take the client out of the map so no lock is held across blocking I/O.
         // A failed call is never replayed: after a complete write, a lost response
         // is ambiguous and retrying capture/restore could duplicate side effects.
-        let mut client = {
-            let mut guard = self.node_clients.lock().unwrap();
-            match guard.remove(node) {
-                Some(c) => c,
-                None => RpcClient::connect(&addr)?,
-            }
+        let cached = self.node_clients.lock().unwrap().remove(node);
+        let mut client = match cached {
+            // A node that registered again may listen on another port.
+            Some(client) if client.peer_addr() == addr => client,
+            _ => RpcClient::connect(&addr)?,
         };
-        let resp = client.call(op, &bytes)?;
+        let resp = client.call_timeout(op, &bytes, Duration::from_millis(timeout_ms))?;
         self.node_clients
             .lock()
             .unwrap()
             .insert(node.to_string(), client);
-        serde_json::from_slice(&resp)
-            .map_err(|e| FabricError::ProtocolError(format!("bad node response: {e}")))
+        RpcClient::decode_response(&resp)
     }
 
     /// RPC dispatch: maps operations to core methods.
@@ -2127,10 +2542,10 @@ impl Coordinator {
                 }
             }
             Op::CheckpointProtect => {
-                let req: protocol::CheckpointIdRequest = serde_json::from_slice(payload)?;
+                let req: protocol::CheckpointProtectRequest = serde_json::from_slice(payload)?;
                 let ctx =
                     OperationContext::for_authority(&req.authority, coordinator.config.stale_ms);
-                match coordinator.protect_checkpoint(&req.checkpoint_id, false, &ctx) {
+                match coordinator.protect_checkpoint(&req.checkpoint_id, req.pinned, &ctx) {
                     Ok(()) => Ok(serde_json::to_vec(&Envelope::ok())?),
                     Err(e) => Ok(serde_json::to_vec(&Envelope::err(&e.to_string()))?),
                 }
@@ -2212,7 +2627,12 @@ impl Coordinator {
                 let req: protocol::RecoveryRequest = serde_json::from_slice(payload)?;
                 let ctx =
                     OperationContext::for_authority(&req.authority, coordinator.config.stale_ms);
-                match coordinator.run_recovery(&ctx) {
+                let outcome = if req.dry_run {
+                    coordinator.plan_recovery()
+                } else {
+                    coordinator.run_recovery(&ctx)
+                };
+                match outcome {
                     Ok(o) => Ok(serde_json::to_vec(&o)?),
                     Err(e) => Ok(serde_json::to_vec(&Envelope::err(&e.to_string()))?),
                 }
@@ -2255,15 +2675,20 @@ impl Coordinator {
                     err = Some(e.to_string());
                 }
                 if ok {
+                    coordinator.rebind_locations(
+                        &req.committed_checkpoints,
+                        &req.node_id,
+                        &req.data_dir,
+                    );
                     for checkpoint_id in &req.committed_checkpoints {
-                        if let Err(e) = coordinator.store.checkpoint_rebind_location(
-                            checkpoint_id,
-                            &req.node_id,
-                            std::path::Path::new(&req.data_dir),
-                        ) {
-                            ok = false;
-                            err = Some(e.to_string());
-                            break;
+                        if let Ok(Some(c)) = coordinator.store.checkpoint_get(checkpoint_id) {
+                            if c.lifecycle == LifecycleState::Failed {
+                                coordinator
+                                    .leftovers
+                                    .lock()
+                                    .unwrap()
+                                    .push((req.node_id.clone(), *checkpoint_id));
+                            }
                         }
                     }
                 }
@@ -2329,13 +2754,7 @@ impl Coordinator {
                     .get("data_dir")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                for checkpoint_id in &req.committed_checkpoints {
-                    coordinator.store.checkpoint_rebind_location(
-                        checkpoint_id,
-                        &req.node_id,
-                        std::path::Path::new(data_dir),
-                    )?;
-                }
+                coordinator.rebind_locations(&req.committed_checkpoints, &req.node_id, data_dir);
                 let mut stale = Vec::new();
                 for hb in &req.workloads {
                     if let Ok(Some(w)) = coordinator.store.workload_get(&hb.workload_id) {
@@ -2357,45 +2776,6 @@ impl Coordinator {
             ))),
         }
     }
-}
-
-fn sweep_stale(
-    store: &Store,
-    nodes: &Arc<Mutex<HashMap<String, RpcClient>>>,
-    stale_ms: u64,
-    epoch: u64,
-) -> FabricResult<()> {
-    let stale_before = now_ms().saturating_sub(stale_ms);
-    let stale = store.nodes_sweep_stale(stale_before)?;
-    if stale.is_empty() {
-        return Ok(());
-    }
-    for n in &stale {
-        store.node_set_status(n, "STALE")?;
-        store.audit_append(
-            "coordinator",
-            "node.stale",
-            None,
-            None,
-            AuditResult::Failed,
-            &format!("node {n} declared stale (epoch {epoch})"),
-        )?;
-        nodes.lock().unwrap().remove(n);
-        for w in store.workload_list()? {
-            if w.active_node.as_deref() == Some(n) {
-                let _ = store.workload_bump_fence(&w.workload_id, w.execution_epoch);
-                store.audit_append(
-                    "coordinator",
-                    "workload.fence_by_stale_node",
-                    Some(&w.workload_id),
-                    None,
-                    AuditResult::Recovered,
-                    &format!("node {n} went stale; workload claim revoked"),
-                )?;
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

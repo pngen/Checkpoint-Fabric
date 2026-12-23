@@ -33,6 +33,16 @@ pub mod restore_states {
     pub const RESUMED: &str = "resumed";
 }
 
+/// Journal of the node-side part of a recovered attempt: resuming the source,
+/// removing staging, rolling providers back, or installing the authority of a
+/// committed restore. It is open from the reconciliation until the node has
+/// confirmed it, so an unreachable node only delays it.
+pub mod node_followup {
+    pub const KIND: &str = "recovery";
+    pub const PENDING: &str = "node_pending";
+    pub const DONE: &str = "node_done";
+}
+
 /// One deterministic recovery action.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecoveryAction {
@@ -51,7 +61,15 @@ pub struct RecoveryOutcome {
     pub ok: bool,
 }
 
-/// Reconcile the durable store after a restart.
+/// Reconcile the durable store after a restart, when no attempt is running.
+pub fn reconcile(store: &Store, ctx: &OperationContext) -> FabricResult<RecoveryOutcome> {
+    let stale_before = now_ms().saturating_sub(ctx.stale_ms);
+    reconcile_with(store, ctx, stale_before, &|_| false)
+}
+
+/// Reconcile the durable store. Attempts for which `is_live` answers true are
+/// still being executed by this coordinator and are left alone. Nodes whose last
+/// heartbeat is older than `stale_before` are marked stale.
 ///
 /// Rules:
 /// - Active attempts with no journal evidence of progress are failed (their
@@ -62,39 +80,170 @@ pub struct RecoveryOutcome {
 ///   `GENERATION_COMMITTED` are failed with a cleanup directive.
 /// - Restore attempts whose journal shows `GENERATION_COMMITTED` but no `RESUMED`
 ///   are marked committed-with-unverified-resume.
-/// - Stale nodes are swept and expired reservations released.
-pub fn reconcile(store: &Store, ctx: &OperationContext) -> FabricResult<RecoveryOutcome> {
+/// - Stale nodes are swept, their workloads fenced, and expired reservations
+///   released.
+pub fn reconcile_with(
+    store: &Store,
+    ctx: &OperationContext,
+    stale_before: u64,
+    is_live: &dyn Fn(&str) -> bool,
+) -> FabricResult<RecoveryOutcome> {
+    let mut out = reconcile_attempts(store, ctx, is_live)?;
+    out.stale_nodes = sweep_stale_nodes(store, stale_before, "declared stale by recovery")?;
+    Ok(out)
+}
+
+/// Reconcile the active attempts and expired reservations only.
+pub fn reconcile_attempts(
+    store: &Store,
+    ctx: &OperationContext,
+    is_live: &dyn Fn(&str) -> bool,
+) -> FabricResult<RecoveryOutcome> {
     let mut out = RecoveryOutcome {
         expired_reservations: store.reservations_expire(now_ms())?,
+        ok: true,
         ..RecoveryOutcome::default()
     };
+    for a in orphaned_attempts(store, is_live)? {
+        // Recorded first: a crash between the two must not lose the node's part.
+        store.journal_append(
+            node_followup::KIND,
+            &a.id,
+            node_followup::PENDING,
+            "attempt reconciled; node has not confirmed its part",
+        )?;
+        match reconcile_attempt(store, &a, ctx) {
+            Ok(action) => out.actions.push(action),
+            Err(e) => {
+                // One damaged attempt must not keep the others from recovering.
+                out.ok = false;
+                out.actions.push(RecoveryAction {
+                    kind: a.kind.clone(),
+                    key: a.id.clone(),
+                    state: "error".into(),
+                    detail: format!("attempt could not be reconciled: {e}"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
 
-    // Stale nodes.
-    let stale_ms = ctx.stale_ms;
-    let stale_before = now_ms().saturating_sub(stale_ms);
+/// What a reconciliation would do, without changing anything.
+pub fn plan(
+    store: &Store,
+    stale_before: u64,
+    is_live: &dyn Fn(&str) -> bool,
+) -> FabricResult<RecoveryOutcome> {
+    let mut out = RecoveryOutcome {
+        expired_reservations: store.reservations_overdue(now_ms())?,
+        stale_nodes: store.nodes_overdue(stale_before)?,
+        ok: true,
+        ..RecoveryOutcome::default()
+    };
+    for a in orphaned_attempts(store, is_live)? {
+        let has = |kind: &str, state: &str| store.journal_has(kind, &a.id, state);
+        let (state, detail) = match a.kind.as_str() {
+            "capture" => {
+                if has("capture", capture_states::DB_COMMITTED)? {
+                    ("db_committed", "would confirm the committed capture")
+                } else if has("capture", capture_states::PERSISTED)? {
+                    ("persisted", "would complete the metadata commit")
+                } else {
+                    ("failed", "would abort the capture attempt")
+                }
+            }
+            "restore" | "rollback" => {
+                if !has("restore", restore_states::GENERATION_COMMITTED)? {
+                    (
+                        "failed",
+                        "would abort the restore attempt and clean the target",
+                    )
+                } else if has("restore", restore_states::RESUMED)? {
+                    ("committed", "would confirm the committed restore")
+                } else {
+                    ("resume_unverified", "would finalize the committed restore")
+                }
+            }
+            _ => ("failed", "would abort the attempt of unknown kind"),
+        };
+        out.actions.push(RecoveryAction {
+            kind: a.kind.clone(),
+            key: a.id.clone(),
+            state: state.into(),
+            detail: detail.into(),
+        });
+    }
+    Ok(out)
+}
+
+/// ACTIVE attempts that no running operation owns.
+fn orphaned_attempts(
+    store: &Store,
+    is_live: &dyn Fn(&str) -> bool,
+) -> FabricResult<Vec<AttemptRecord>> {
+    let mut out = Vec::new();
+    for a in store.attempts_in_state("ACTIVE")? {
+        if is_live(&a.id) {
+            continue;
+        }
+        // An operation gives up its attempt only after it recorded the result,
+        // so the state has to be read again after the check above.
+        match store.attempt_get(&a.id)? {
+            Some(current) if current.state == "ACTIVE" => out.push(current),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Mark overdue nodes stale and revoke the workload claims of every stale node.
+/// Claims are looked up by the node's state, not by this sweep's transitions, so
+/// a sweep that failed halfway is completed by the next one.
+pub fn sweep_stale_nodes(
+    store: &Store,
+    stale_before: u64,
+    reason: &str,
+) -> FabricResult<Vec<String>> {
     let stale = store.nodes_sweep_stale(stale_before)?;
     for n in &stale {
-        store.node_set_status(n, "STALE")?;
         store.audit_append(
             "coordinator",
             "node.stale",
             None,
             None,
             AuditResult::Failed,
-            &format!("node {n} declared stale by recovery"),
+            &format!("node {n} {reason}"),
         )?;
-        out.stale_nodes.push(n.clone());
     }
-
-    // Active attempts.
-    let attempts = store.attempts_in_state("ACTIVE")?;
-    for a in attempts {
-        let action = reconcile_attempt(store, &a, ctx)?;
-        out.actions.push(action);
+    let all_stale: std::collections::HashSet<String> = store
+        .node_list()?
+        .into_iter()
+        .filter(|n| n.status == "STALE")
+        .map(|n| n.id)
+        .collect();
+    if all_stale.is_empty() {
+        return Ok(stale);
     }
-
-    out.ok = true;
-    Ok(out)
+    for w in store.workload_list()? {
+        let Some(node) = w.active_node.as_ref().filter(|n| all_stale.contains(*n)) else {
+            continue;
+        };
+        match store.workload_bump_fence(&w.workload_id, w.execution_epoch) {
+            Ok(_) => store.audit_append(
+                "coordinator",
+                "workload.fence_by_stale_node",
+                Some(&w.workload_id),
+                None,
+                AuditResult::Recovered,
+                &format!("node {node} went stale; workload claim revoked"),
+            )?,
+            // Claimed or restored elsewhere in the meantime.
+            Err(FabricError::StaleWorkloadEpoch { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(stale)
 }
 
 fn reconcile_attempt(
@@ -193,7 +342,25 @@ fn reconcile_attempt(
                         .into(),
                 });
             }
-            // Nothing durable: fail the attempt cleanly.
+            // Nothing durable: fail the attempt cleanly, and its checkpoint with
+            // it. A row left in CAPTURING or SEALED would stay there for ever.
+            if let Some(checkpoint_id) = a.checkpoint_id {
+                if let Some(checkpoint) = store.checkpoint_get(&checkpoint_id)? {
+                    if !matches!(
+                        checkpoint.lifecycle,
+                        LifecycleState::Available
+                            | LifecycleState::Restored
+                            | LifecycleState::Retired
+                            | LifecycleState::Failed
+                    ) {
+                        store.checkpoint_set_lifecycle(
+                            &checkpoint_id,
+                            LifecycleState::Failed,
+                            IntegrityState::Pending,
+                        )?;
+                    }
+                }
+            }
             store.attempt_finish(
                 &key,
                 "FAILED",

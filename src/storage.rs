@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::errors::{FabricError, FabricResult};
 use crate::integrity;
@@ -49,11 +50,43 @@ pub trait StorageBackend: Send + Sync {
     fn free_bytes(&self) -> FabricResult<u64>;
 }
 
+/// How long a rename, removal or sync is repeated while another process, such as
+/// a virus scanner, has the file open. Only Windows refuses these.
+const IN_USE_RETRY: Duration = Duration::from_secs(2);
+
+fn retry_while_in_use<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let deadline = Instant::now() + IN_USE_RETRY;
+    loop {
+        match op() {
+            // ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION, DIR_NOT_EMPTY
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Remove a directory tree. One that does not exist counts as removed.
+pub fn remove_dir(dir: &Path) -> std::io::Result<()> {
+    match retry_while_in_use(|| fs::remove_dir_all(dir)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Local filesystem storage with atomic promotion semantics.
 ///
 /// Layout under the root:
 ///   staging/<attempt_id>/          (invisible to committed enumeration)
 ///   checkpoints/<checkpoint_id>/   (committed, atomic via directory rename)
+///
+/// A deletion renames the directory into staging first, so a crash in the middle
+/// of it never leaves a half-deleted checkpoint in the committed area.
 ///
 /// Durability: files are fsynced before promotion; the parent directory is fsynced
 /// after promotion on platforms that allow directory handles (no-op on Windows,
@@ -85,8 +118,31 @@ impl LocalStorage {
         self.staging_root()
     }
 
+    /// Take a directory out of the committed area in one step, then delete it.
+    /// What cannot be deleted now is left to the staging sweep.
+    fn discard(&self, dir: &Path) -> FabricResult<()> {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let aside = self.staging_root().join(format!(
+            "deleted-{name}-{}",
+            crate::id::Id::random().to_hex()
+        ));
+        match retry_while_in_use(|| fs::rename(dir, &aside)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        }
+        sync_dir(&self.checkpoints_dir());
+        if let Err(e) = remove_dir(&aside) {
+            log::warn!("{} is left to the staging sweep: {e}", aside.display());
+        }
+        Ok(())
+    }
+
     /// Remove only abandoned staging directories older than `ttl_ms`. Active
     /// attempt paths in `keep` are never age-expired while an operation is live.
+    /// A directory that cannot be removed is skipped, the next sweep retries it.
     pub fn recover_partial_older_than(
         &self,
         keep: &HashSet<PathBuf>,
@@ -94,8 +150,7 @@ impl LocalStorage {
     ) -> FabricResult<Vec<PathBuf>> {
         let mut removed = Vec::new();
         if let Ok(entries) = fs::read_dir(self.staging_root()) {
-            for entry in entries {
-                let entry = entry?;
+            for entry in entries.flatten() {
                 let p = entry.path();
                 if !p.is_dir() || keep.contains(&p) {
                     continue;
@@ -108,8 +163,10 @@ impl LocalStorage {
                         .and_then(|modified| modified.elapsed().ok())
                         .is_some_and(|age| age.as_millis() >= u128::from(ttl_ms));
                 if old_enough {
-                    fs::remove_dir_all(&p)?;
-                    removed.push(p);
+                    match remove_dir(&p) {
+                        Ok(()) => removed.push(p),
+                        Err(e) => log::warn!("cannot remove staging {}: {e}", p.display()),
+                    }
                 }
             }
         }
@@ -144,10 +201,14 @@ impl StorageBackend for LocalStorage {
     fn promote(&self, staging: &Path, commit: &Path) -> FabricResult<()> {
         if commit.exists() {
             // Never silently overwrite existing committed checkpoints.
-            return Err(FabricError::StorageError(format!(
-                "commit path already exists: {}",
-                commit.display()
-            )));
+            if self.is_committed_dir(commit) {
+                return Err(FabricError::StorageError(format!(
+                    "commit path already exists: {}",
+                    commit.display()
+                )));
+            }
+            // The rest of an interrupted deletion is not a checkpoint.
+            self.discard(commit)?;
         }
         let parent = commit
             .parent()
@@ -157,7 +218,7 @@ impl StorageBackend for LocalStorage {
         }
         // fsync staging files before promotion for durability of content.
         sync_dir_children(staging)?;
-        fs::rename(staging, commit)?;
+        retry_while_in_use(|| fs::rename(staging, commit))?;
         sync_dir(parent);
         Ok(())
     }
@@ -176,7 +237,7 @@ impl StorageBackend for LocalStorage {
     fn delete_committed(&self, checkpoint_id: &crate::id::Id) -> FabricResult<()> {
         let dir = self.commit_dir(checkpoint_id);
         if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+            self.discard(&dir)?;
         }
         Ok(())
     }
@@ -205,25 +266,9 @@ impl StorageBackend for LocalStorage {
     }
 
     fn free_bytes(&self) -> FabricResult<u64> {
-        // Deterministic capacity signal: the size of the root tree is reported
-        // rather than pretending to know platform volume stats portably.
-        let mut total = 0u64;
-        let mut stack = vec![self.root.clone()];
-        while let Some(dir) = stack.pop() {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if let Ok(ft) = entry.file_type() {
-                        if ft.is_dir() {
-                            stack.push(p);
-                        } else if let Ok(m) = fs::metadata(p) {
-                            total = total.saturating_add(m.len());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(total)
+        fs2::available_space(&self.root).map_err(|e| {
+            FabricError::StorageError(format!("free space of {}: {e}", self.root.display()))
+        })
     }
 }
 
@@ -263,31 +308,19 @@ pub fn safe_join(base: &Path, rel: &str) -> FabricResult<PathBuf> {
     Ok(base.join(rel_path))
 }
 
-/// Fsync all regular files in a directory (before promotion).
-///
-/// On Windows, `sync_all` on read-only handles fails with access-denied, so
-/// per-file fsync before rename is skipped there (the write path already
-/// fsyncs through write handles); this is documented in ARCHITECTURE.md.
+/// Fsync all regular files in a directory (before promotion). The files are
+/// opened for writing, because Windows refuses to flush a read-only handle.
 pub fn sync_dir_children(dir: &Path) -> FabricResult<()> {
-    #[cfg(windows)]
-    {
-        let _ = dir;
-        Ok(())
-    }
-    #[cfg(unix)]
-    {
-        let entries = fs::read_dir(dir)?;
-        for entry in entries {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let f = fs::File::open(entry.path())?;
-                f.sync_all()?;
-            } else if entry.file_type()?.is_dir() {
-                sync_dir_children(&entry.path())?;
-            }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            retry_while_in_use(|| fs::OpenOptions::new().write(true).open(entry.path()))?
+                .sync_all()?;
+        } else if entry.file_type()?.is_dir() {
+            sync_dir_children(&entry.path())?;
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Fsync a directory handle where the platform supports it (no-op on Windows).

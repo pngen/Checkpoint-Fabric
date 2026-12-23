@@ -188,9 +188,13 @@ capture and restore validate the expected source lifecycle inside their transact
     reservation, and finish the attempt.
 
 A source-resume failure after step 9 does not erase a committed checkpoint. It is
-reported as `RESUME_FAILED`. Failures before the metadata commit resume/abort providers,
-remove staging and any uncommitted promoted object, mark the attempt failed, and release
-the reservation.
+reported as `RESUME_FAILED`, and the resume is repeated until the node confirms it.
+Failures before the metadata commit resume/abort providers, remove staging and any
+uncommitted promoted object, mark the attempt failed, and release the reservation. A
+failed replication after the commit is logged and does not change the result.
+
+A workload that is claimed by a node is captured there and nowhere else. When that node
+is not active, the capture is refused.
 
 ## 8. Provider boundary
 
@@ -212,8 +216,8 @@ application; an empty requested set is not a native process checkpoint.
 
 ### Filesystem restore rollback
 
-Before mutation, the filesystem provider writes a per-attempt durable journal below the
-configured restore root. It records previous bytes for overwritten files and which files
+Before mutation, the filesystem provider writes a durable journal per attempt and
+component below the configured restore root. It records previous bytes for overwritten files and which files
 and directories are newly created. It rejects absolute/traversal paths, duplicate
 destinations, the reserved journal directory, symlink roots, symlink ancestors, and
 symlink destinations.
@@ -221,7 +225,14 @@ symlink destinations.
 If provider application or verification fails, cleanup runs in reverse provider order.
 If the process restarts before generation commit, the durable journal lets a new provider
 instance restore touched files and remove only paths it created; unrelated files remain.
-The journal is discarded only after the coordinator's restore commit and authority grant.
+Restored files are synced before the restore is reported. The journal is discarded only
+after the coordinator's restore commit and authority grant.
+
+A capture refuses two sources that contain the same relative path, and file names that
+are not valid Unicode, because neither could be restored. It skips the journal directory.
+
+Cleanup is bound to the attempt: a provider that restored nothing in an attempt, or
+already cleaned it up, does nothing. A repeated or late cleanup leaves later state alone.
 
 ## 9. Restore, rollback, migration, and fork
 
@@ -253,7 +264,8 @@ not falsely rolled back.
 Rollback uses restore but always creates a new workload generation and a `ROLLBACK_OF`
 lineage record. It does not rewrite history.
 
-Migration is checkpoint-based. A missing target replica is fetched and verified, restore
+Migration is checkpoint-based. Its source is the node that holds the workload now, or
+the node of the capture when none does. A missing target replica is fetched and verified, restore
 commits target authority with a new token/epoch, and `MIGRATED_FROM` is recorded. The old
 node's heartbeat no longer matches and its local attachment is revoked. The target must
 already be registered and expose compatible providers; the fabric does not provision it.
@@ -307,9 +319,16 @@ CRC-32C detects common stored-byte corruption quickly; SHA-256 and exact byte co
 provide full unkeyed integrity checks. These are not signatures or malicious-writer
 authentication.
 
-Local promotion is an atomic directory rename after write-handle flushes. Unix also
-recursively syncs files and syncs the parent directory. Those read/directory-handle sync
-steps are no-ops on Windows; this is a documented platform durability limit.
+Local promotion syncs every file of the staging directory and then renames it in one
+step. Unix also syncs the parent directory. That step is a no-op on Windows; this is a
+documented platform durability limit. Deletion renames the checkpoint into staging first
+and removes it there, so an interrupted deletion never leaves a partial checkpoint that
+looks committed or blocks its name. On Windows a rename or removal that another process
+blocks is repeated for about two seconds.
+
+Verification checks every replica on an active node. Damaged replicas are reported and
+recorded as unverified. The checkpoint is `Corrupt` only when no replica is valid and all
+of the active ones could be asked.
 
 ## 12. Metadata persistence and coordinator authority
 
@@ -322,26 +341,39 @@ the same data directory. The coordinator epoch is claimed transactionally: an au
 start uses stored epoch + 1, and an explicit epoch must strictly exceed the stored value.
 This is single-writer failover fencing, not consensus or distributed leader election.
 
-Capture and restore reservations are uniquely scoped and expire. Checkpoint identity and
+The policy that was activated last stays in force across restarts, whatever its version.
+
+Capture and restore reservations are uniquely scoped and expire. A running operation
+renews its reservation. Retirement holds the restore reservation of its checkpoint. Checkpoint identity and
 `(workload_id, checkpoint_generation)` are unique; conflicting inserts fail instead of
 silently appending components to another object.
 
 ## 13. Crash recovery
 
-Recovery reconciles active attempts from durable journal state:
+The coordinator reconciles active attempts from durable journal state when it starts, and
+whenever an attempt was left behind by an operation that ended without a result. The
+`recovery` command does the same on request; with `--dry-run` it only reports. Attempts
+that are being executed are never touched.
 
 | Durable evidence | Recovery decision |
 |---|---|
-| capture before `persisted` | fail attempt, release reservation, resume/clean source |
+| capture before `persisted` | fail attempt and checkpoint, release reservation, resume/clean source |
 | capture `persisted`, no `db_committed`, complete anchored metadata | rerun atomic capture commit idempotently |
 | capture `persisted`, incomplete location/anchor/metadata | mark failed/corrupt and delete incomplete physical object |
-| restore before component application | fail attempt and clean staging |
+| restore before component application | fail attempt and clean target |
 | restore `components_restored`, no `generation_committed` | provider rollback, return checkpoint to `AVAILABLE`, fail attempt |
 | restore `generation_committed`, no `resumed` | preserve commit, install/finalize target authority, report resume unverified |
 | committed attempt | confirm committed and release reservation |
 
-Recovery also expires reservations and marks stale nodes. It never reconstructs missing
-components, byte counts, locations, or lineage from an empty scaffold.
+The node's part of a decision (resume, cleanup, authority grant) is journaled as pending
+before the decision and as done after the node confirmed it. Pending parts are repeated
+with a growing delay of at most one minute while the node is active. Until they are done,
+no new capture or restore of the workload starts on that node. A node refuses the cleanup
+of an attempt that it is still executing, which also makes the coordinator repeat it.
+
+Recovery also expires reservations, marks stale nodes, and fences their workloads. It
+never reconstructs missing components, byte counts, locations, or lineage from an empty
+scaffold. A failed checkpoint that a node reports at its registration is deleted there.
 
 ## 14. Nodes, restart, and fencing
 
@@ -352,9 +384,14 @@ coordinator rebinds matching durable locations from the old transient node ident
 the new one.
 
 Heartbeats report attached workloads with execution epoch/fence token and provider
-versions. A mismatch causes coordinator-side release and node-side detachment. A stale
-node causes the workload execution epoch to advance and authority to clear. Ten
-consecutive heartbeat failures stop the node.
+versions. A mismatch causes coordinator-side release and node-side detachment, unless a
+newer authority was installed since that heartbeat was sent. A stale node causes the
+workload execution epoch to advance and authority to clear. After a coordinator start,
+nodes have one full staleness period to register again.
+
+After a failed or refused heartbeat the node registers again, with the epoch that the
+coordinator names, so it survives a coordinator restart and a period of staleness. Ten
+consecutive heartbeat failures stop the node, and its process ends with an error.
 
 Epochs, boot IDs, fence tokens, and roles protect runtime ordering inside the trusted
 deployment. Because TCP peers are not authenticated, none is a network credential.
@@ -364,13 +401,17 @@ deployment. Because TCP peers are not authenticated, none is a network credentia
 The 24-byte `CFAB` header contains protocol version, typed operation, flags, request ID,
 payload length, and CRC-32C. Payloads are JSON and capped at 16 MiB. Receive buffers are
 bounded; malformed, truncated, oversized, unknown-operation, version, and checksum
-failures close the connection. Read/write timeout is 30 seconds. The coordinator accepts
-64 concurrent connections by default; a node accepts 16.
+failures close the connection. Connecting is limited to 10 seconds and idle reads and
+writes to 30 seconds. A caller sets a longer limit for the answer to an operation that
+moves checkpoint data: 5 minutes per node operation, 30 minutes for a CLI command. An
+answer that exceeds the frame limit is replaced by an error. The coordinator accepts 64
+concurrent connections by default; a node accepts 16.
 
 Once a request frame has been written, losing the response is ambiguous. `RpcClient`
 returns the original error and reconnects only for the caller's next operation. It never
-automatically replays the failed call. This is at-most-once client behavior, not global
-server-side request deduplication.
+automatically replays the failed call. A connection that was idle for 20 seconds, or that
+the peer has closed, is replaced before anything is sent on it. This is at-most-once
+client behavior, not global server-side request deduplication.
 
 ## 16. Replication bounds
 
@@ -378,7 +419,8 @@ The coordinator grants the source a checkpoint-scoped fetch token with a five-mi
 TTL. The target fetches the manifest and then each component in 1 MiB chunks. It requires
 the coordinator anchor, identical manifest/component lists, safe exact paths, expected
 offsets, nonzero progress until completion, no overshoot beyond declared size, exact
-final size, and final SHA-256 before promotion.
+final size, and final SHA-256 before promotion. Verified sources are tried first, and the
+next source follows when one fails.
 
 Capture replication is best effort toward `min_valid_replicas`; restore later enforces
 the policy minimum. Replication is bounded per chunk and by manifest-declared component
@@ -393,11 +435,13 @@ paths must be one direct child lexically and, when present, canonically.
 
 Retirement refuses protected checkpoints and active restore reservations. It asks every
 recorded node to delete the checkpoint and treats both RPC failure and structured node
-error as failure. Only after all deletions succeed does SQLite mark `RETIRED`, clear
-locations, and zero the replica count. A partial failure retains metadata for retry.
+error as failure. A location is removed as soon as its node confirmed the deletion. Only
+after all deletions succeed does SQLite mark `RETIRED` and zero the replica count. A
+partial failure retains the other locations for retry. Only restorable checkpoints count
+toward `min_generations_retained`.
 
 Coordinator and node shutdown stop accept/heartbeat loops and join workers within
-bounded transport timeouts. The multiprocess example owns children with `Drop` guards
+bounded transport timeouts. Idle connections notice the stop within 100 milliseconds. The multiprocess example owns children with `Drop` guards
 that kill and reap on panic as well as on normal cleanup.
 
 ## 18. Source map
